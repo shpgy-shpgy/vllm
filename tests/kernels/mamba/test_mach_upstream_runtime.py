@@ -640,3 +640,46 @@ def test_two_b_attention_growth_does_not_reset_pending_recurrent_state():
     # A recycled attention ID must be reset when allocated to a state group.
     assert _flatten_new(([], [11], []), (1, 2)) == [11]
     assert _flatten_new(None, (1, 2)) == []
+
+
+@pytest.mark.parametrize(
+    "reject", [None, "tp", "dtype", "backend", "quant", "env", "offload", "compile_mm"]
+)
+def test_qwen35_08b_admission_is_shared_and_scoped(auto_worker, monkeypatch, reject):
+    import torch
+
+    from vllm.mach.mxfp6 import auto_defaults, qwen35_08b
+
+    cfg = auto_worker.vllm_config
+    mc = cfg.model_config
+    hf = mc.hf_text_config
+    hf.hidden_size, hf.intermediate_size, hf.num_hidden_layers = 1024, 3584, 24
+    monkeypatch.setattr(qwen35_08b.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        qwen35_08b.current_platform, "is_device_capability", lambda *_: True
+    )
+    monkeypatch.setattr(qwen35_08b.importlib.util, "find_spec", lambda *_: object())
+    if reject == "tp":
+        cfg.parallel_config.tensor_parallel_size = 2
+    elif reject == "dtype":
+        mc.dtype = torch.float16
+    elif reject == "backend":
+        cfg.kernel_config.linear_backend = "flashinfer_cutedsl"
+    elif reject == "quant":
+        mc.hf_config.quantization_config["config_groups"]["linear"]["weights"][
+            "group_size"
+        ] = 16
+    elif reject == "env":
+        monkeypatch.setenv("VLLM_MXFP6_SM120_MXFP8_NATIVE", "0")
+    elif reject == "offload":
+        cfg.offload_config = SimpleNamespace(uva=SimpleNamespace(cpu_offload_gb=1))
+    elif reject == "compile_mm":
+        cfg.compilation_config = SimpleNamespace(compile_mm_encoder=True)
+    qwen35_08b.configure(cfg)
+    assert mc.mach_qwen35_08b == (reject is None)
+    auto_defaults.activate(auto_worker)
+    assert auto_worker._mach_auto_defaults == (
+        {"VLLM_MACH_MXFP8_SWIGLU_QUANT": True} if reject is None else {}
+    )
+    assert not envs.VLLM_MACH_MXFP8_2B_NATIVE
+    assert not envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY

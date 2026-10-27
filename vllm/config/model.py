@@ -409,6 +409,9 @@ class ModelConfig:
     mm_device_do_normalize: InitVar[bool | None] = None
     mm_processor_device: InitVar[MMProcessorDevice | None] = None
 
+    mach_qwen35_08b: bool = field(default=False, init=False, repr=False)
+    """Internal SM120 admission shared by API preprocessing and model workers."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -422,6 +425,7 @@ class ModelConfig:
         the final hidden states.
         """
         ignored_factors = {
+            "mach_qwen35_08b",
             "convert",
             "tokenizer",
             "tokenizer_mode",
@@ -461,6 +465,8 @@ class ModelConfig:
         from vllm.config.utils import get_hash_factors, hash_factors
 
         factors = get_hash_factors(self, ignored_factors)
+        if self.mach_qwen35_08b:
+            factors["mach_qwen35_08b"] = True
 
         # NOTE: For some models (e.g, Qwen3-VL), whether the MM code path is enabled
         # affects the computation graph of the language model, therefore we add it

@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 import vllm.envs as envs
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.argmax_triton import (
     indexed_argmax_triton,
@@ -488,6 +489,9 @@ def prepare_hybrid_nvfp4_lm_head(
     candidates: int,
 ) -> bool:
     """Create one NVFP4 b12x copy, or keep the BF16 lm-head path."""
+    config = get_current_vllm_config_or_none()
+    if config is not None and getattr(config.model_config, "mach_qwen35_08b", False):
+        return False
     if hasattr(layer, _STATE_NAME):
         return True
 

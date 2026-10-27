@@ -142,6 +142,32 @@ class Qwen3_5ProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config(Qwen3_5Config)
 
+    def get_hf_processor(self, **kwargs: object):
+        processor = super().get_hf_processor(**kwargs)
+        mm_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
+        if (
+            self.ctx.model_config.dtype == torch.bfloat16
+            and mm_kwargs.get("return_tensors", "pt") == "pt"
+        ):
+            from vllm.transformers_utils.processors.qwen3_5 import (
+                get_bf16_image_processor,
+            )
+
+            if getattr(self.ctx.model_config, "mach_qwen35_08b", False):
+                from vllm.mach.mxfp6.qwen35_08b import image_processor
+                from vllm.transformers_utils.processors.qwen3_5 import (
+                    get_device_image_processor,
+                    normalization_signature,
+                )
+
+                reference = image_processor(self.ctx.model_config)
+                if reference is not None:
+                    return get_device_image_processor(
+                        processor, normalization_signature(reference)
+                    )
+            return get_bf16_image_processor(processor)
+        return processor
+
 
 class Qwen3_5MoeProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self):

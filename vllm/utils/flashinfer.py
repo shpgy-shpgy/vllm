@@ -997,6 +997,15 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        if backend == "qwen35-08b-native":
+            from vllm.mach.mxfp6.qwen35_08b import LLM_SHAPES
+            from vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120 import (
+                _native_gemm_impl,
+            )
+
+            assert (B.shape[1], A.shape[1]) in LLM_SHAPES
+            assert out_dtype == torch.bfloat16 and not use_8x4_sf_layout
+            return _native_gemm_impl(A, B.t(), A_scale, B_scale)
         if backend == "b12x-decode":
             # Dispatch inside the custom op to preserve the dynamic compile range.
             m, k = A.shape

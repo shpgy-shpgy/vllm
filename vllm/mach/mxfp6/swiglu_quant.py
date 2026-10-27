@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen3.5 2B/4B SwiGLU quantization ported from vllm-mach e5a444e.
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Qwen3.5 SwiGLU quantization ported from vllm-mach e5a444e.
 
 Preserves upstream's single BF16 rounding, CUDA E8M0 conversion and M16/24
 PDL policy. Explicit MLP wiring replaces upstream's Inductor source rewriting;
@@ -19,7 +20,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 _REGISTERED = False
-_COUNTS = Counter()
+_COUNTS: Counter[tuple[bool, int, int]] = Counter()
 
 
 def receipt() -> dict:
@@ -94,10 +95,13 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         or x.dtype != torch.bfloat16
         or not x.is_cuda
         or not x.is_contiguous()
-        or x.shape[1] not in (12288, 18432)
-        or not 1 <= x.shape[0] <= 128
+        or x.shape[1] not in (7168, 12288, 18432)
+        or not 1 <= x.shape[0] <= (16384 if x.shape[1] == 7168 else 128)
     ):
-        raise ValueError("Expected contiguous CUDA BF16 2B/4B gate/up, M=1..128")
+        raise ValueError(
+            "Expected contiguous CUDA BF16 Qwen3.5 gate/up, "
+            "M=1..16384 for 0.8B or M=1..128 for 2B/4B"
+        )
     m, width = x.shape
     _COUNTS[(torch.cuda.is_current_stream_capturing(), m, width)] += 1
     k = width // 2
@@ -132,7 +136,8 @@ def _down_impl(
     from vllm.utils.flashinfer import mm_mxfp8
 
     # Runtime M must stay inside the opaque op: Dynamo initially traces prefill.
-    if 1 <= x.shape[0] <= 128 and x.is_contiguous():
+    max_fused_rows = 16384 if x.shape[1] == 7168 else 128
+    if 1 <= x.shape[0] <= max_fused_rows and x.is_contiguous():
         values, sf = quantize(x)
     else:
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -152,9 +157,7 @@ def _down_impl(
             record_swiglu(int(x.shape[0]))
         return gemm(values, weight, sf, scales)
     if backend == "mach-4b-native":
-        return torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm(
-            values, weight, sf, scales
-        )
+        return torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm(values, weight, sf, scales)
     if use_native and 1 <= x.shape[0] <= 64:
         return torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm_pdl(
             values,
@@ -209,6 +212,7 @@ def prepare_model(model, config) -> int:
     hf = mc.hf_text_config
     shape = (getattr(hf, "hidden_size", None), getattr(hf, "intermediate_size", None))
     if getattr(hf, "model_type", None) != "qwen3_5_text" or shape not in (
+        (1024, 3584),
         (2048, 6144),
         (2560, 9216),
     ):
@@ -273,7 +277,7 @@ def prepare_model(model, config) -> int:
                 getattr(this, "_mxfp6_sm120_fused_swiglu_prepared", False),
             )
 
-        mlp.forward = types.MethodType(forward, mlp)
+        mlp.forward = types.MethodType(forward, mlp)  # type: ignore[method-assign]
         mlp._mach_swiglu_quant = True
         count += 1
     logger.info(

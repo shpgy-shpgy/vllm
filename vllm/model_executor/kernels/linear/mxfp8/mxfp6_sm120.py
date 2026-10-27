@@ -93,9 +93,7 @@ def load_mxfp6_sm120_mxfp8_libraries() -> None:
             f"unexpected mxfp8_sm120::allocate_workspace schema: {workspace_schema}"
         )
     if "bool use_pdl" not in gemm_schema:
-        raise RuntimeError(
-            f"mxfp8_sm120::gemm does not expose PDL: {gemm_schema}"
-        )
+        raise RuntimeError(f"mxfp8_sm120::gemm does not expose PDL: {gemm_schema}")
 
 
 def _native_gemm_impl_with_options(
@@ -303,6 +301,7 @@ def warmup_mxfp6_sm120_mxfp8_workspaces(
     sizes: tuple[int, ...] | list[int] | None = None,
     *,
     use_pdl: bool = False,
+    min_m: int | None = None,
 ) -> int:
     """Pre-allocate and first-launch native workspaces for model GEMM shapes.
 
@@ -316,9 +315,9 @@ def warmup_mxfp6_sm120_mxfp8_workspaces(
         return 0
     if sizes is None:
         sizes = (17, 32, 64, 128, 256, 512, 1024, 2048)
-    warmup_sizes = tuple(
-        sorted({int(m) for m in sizes if int(m) >= _MXFP6_NATIVE_MIN_M})
-    )
+    if min_m is None:
+        min_m = _MXFP6_NATIVE_MIN_M
+    warmup_sizes = tuple(sorted({int(m) for m in sizes if int(m) >= min_m}))
     if not warmup_sizes:
         return 0
 
@@ -347,20 +346,23 @@ def warmup_mxfp6_sm120_mxfp8_workspaces(
             input_ = torch.zeros(
                 (m, k), device=torch.device("cuda", device_index), dtype=torch.bfloat16
             )
-            if use_pdl:
+            if use_pdl or m < _MXFP6_NATIVE_MIN_M:
                 input_mxfp8, input_scale = mxfp8_e4m3_quantize(
                     input_, is_sf_swizzled_layout=True
                 )
-                torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm_pdl(
+                op = (
+                    torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm_pdl
+                    if use_pdl
+                    else torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm
+                )
+                op(
                     input_mxfp8,
                     weight,
                     input_scale,
                     weight_scale,
                 )
             else:
-                torch.ops.vllm.mxfp6_sm120_mxfp8_gemm(
-                    input_, weight, weight_scale
-                )
+                torch.ops.vllm.mxfp6_sm120_mxfp8_gemm(input_, weight, weight_scale)
             launches += 1
     for device_index, _, _ in by_shape:
         torch.accelerator.synchronize(device_index)

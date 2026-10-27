@@ -86,6 +86,19 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
             weight_scale_swizzled.contiguous(), requires_grad=False
         )
 
+        from vllm.mach.mxfp6.qwen35_08b import LLM_SHAPES, NATIVE_BACKEND
+
+        if (
+            getattr(get_current_vllm_config().model_config, "mach_qwen35_08b", False)
+            and (N, K) in LLM_SHAPES
+        ):
+            from .mxfp6_sm120 import load_mxfp6_sm120_mxfp8_libraries
+
+            load_mxfp6_sm120_mxfp8_libraries()
+            layer.mxfp8_backend = NATIVE_BACKEND
+            layer.mxfp6_sm120_mxfp8_weight_values = layer.weight
+            layer.mxfp6_sm120_mxfp8_weight_scales = layer.weight_scale
+
     def apply_weights(
         self,
         layer: torch.nn.Module,

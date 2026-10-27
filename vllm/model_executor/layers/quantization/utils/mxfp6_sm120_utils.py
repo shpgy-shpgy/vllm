@@ -718,6 +718,19 @@ def warmup_mxfp6_sm120_stream(
     dtype: torch.dtype,
 ) -> None:
     """Register the current CUDA stream with the frozen Stream-K workspace."""
+    models = (models,) if isinstance(models, torch.nn.Module) else tuple(models)
+    from vllm.mach.mxfp6.qwen35_08b import NATIVE_BACKEND
+
+    for model in models:
+        if any(
+            getattr(layer, "mxfp8_backend", None) == NATIVE_BACKEND
+            for layer in model.modules()
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120 import (
+                warmup_mxfp6_sm120_mxfp8_workspaces,
+            )
+
+            warmup_mxfp6_sm120_mxfp8_workspaces(model, token_sizes, min_m=1)
     problems = _collect_w6a8_problems(models)
     if not problems:
         return

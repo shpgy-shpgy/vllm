@@ -109,3 +109,17 @@ def test_launch_registered_in_main():
     assert hasattr(launch_module, "cmd_init")
     subcmds = launch_module.cmd_init()
     assert any(s.name == "launch" for s in subcmds)
+
+
+def test_api_module_honors_api_server_count(monkeypatch):
+    """The compatibility module must use the CLI multi-API launcher."""
+    import sys
+
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+    from vllm.entrypoints.launchers.api_server.entry import main
+
+    monkeypatch.setattr(sys, "argv", ["api_server", "--api-server-count", "4"])
+    with patch.object(ServeSubcommand, "cmd") as dispatch:
+        main()
+    assert dispatch.call_count == 1
+    assert dispatch.call_args.args[0].api_server_count == 4

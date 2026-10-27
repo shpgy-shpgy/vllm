@@ -1666,6 +1666,10 @@ class VllmConfig:
         else:
             self._validate_v1_model_runner()
 
+        from vllm.mach.mxfp6.qwen35_08b import configure as configure_qwen35_08b
+
+        configure_qwen35_08b(self)
+
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
 

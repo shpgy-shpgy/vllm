@@ -69,6 +69,8 @@ def model_size(cfg):
         return "2b"
     if shape == (2560, 9216, 32):
         return "4b"
+    if shape == (1024, 3584, 24):
+        return "0.8b"
     return None
 
 
@@ -121,6 +123,11 @@ def activate(worker):
     if size is None or torch.cuda.get_device_capability(worker.device) != (12, 0):
         return
     values: dict[str, bool | str] = {"VLLM_MACH_MXFP8_SWIGLU_QUANT": True}
+    if size == "0.8b":
+        if getattr(worker.vllm_config.model_config, "mach_qwen35_08b", False):
+            worker._mach_auto_size = size
+            _publish(worker, values)
+        return
     native = envs.VLLM_MXFP6_SM120_MXFP8_NATIVE and _available(
         "vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120",
         "load_mxfp6_sm120_mxfp8_libraries",
@@ -171,7 +178,7 @@ def _publish(worker, values):
 
 
 def activate_head(worker):
-    if not getattr(worker, "_mach_auto_size", None):
+    if getattr(worker, "_mach_auto_size", None) not in ("2b", "4b"):
         return
     if any(
         (
@@ -222,7 +229,7 @@ def activate_head(worker):
 
 
 def activate_graph(worker):
-    if not getattr(worker, "_mach_auto_size", None):
+    if getattr(worker, "_mach_auto_size", None) not in ("2b", "4b"):
         return
     if "VLLM_MACH_MXFP8_GRAPH_POLICY" in os.environ:
         return

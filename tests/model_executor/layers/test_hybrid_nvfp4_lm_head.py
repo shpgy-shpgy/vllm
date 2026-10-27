@@ -385,3 +385,20 @@ def test_head_graph_topk_sampling_and_presence_match_eager(monkeypatch):
         rng_before = torch.cuda.get_rng_state()
         processor.sample_topk_tokens(layer, hidden, **kwargs)
         assert not torch.equal(rng_before, torch.cuda.get_rng_state())
+
+
+@pytest.mark.parametrize("qwen35_08b", [False, True])
+def test_qwen35_08b_keeps_bf16_head_with_template_default(monkeypatch, qwen35_08b):
+    """Model admission takes priority over the template's shared NVFP4 default."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("VLLM_HYBRID_NVFP4_LM_HEAD", "1")
+    config = SimpleNamespace(model_config=SimpleNamespace(mach_qwen35_08b=qwen35_08b))
+    monkeypatch.setattr(hybrid_nvfp4, "get_current_vllm_config_or_none", lambda: config)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.empty((8, 4), dtype=torch.bfloat16))
+    layer.weight._hybrid_nvfp4_lm_head_shared_state = _state()
+    weight = layer.weight
+    assert prepare_hybrid_nvfp4_lm_head(layer, candidates=4) == (not qwen35_08b)
+    assert (hybrid_nvfp4.get_hybrid_nvfp4_lm_head(layer) is None) == qwen35_08b
+    assert layer.weight is weight and layer.weight.dtype == torch.bfloat16

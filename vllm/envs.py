@@ -2092,7 +2092,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Upstream 2B BA: small-M GEMV plus native M16, opt-in.
     "VLLM_MACH_MXFP8_2B_BA": lambda: os.getenv("VLLM_MACH_MXFP8_2B_BA", "0") == "1",
-    # Upstream 2B/4B SwiGLU quantizer; opt-in until serving qualification.
+    # Upstream SwiGLU quantizer; also enabled by model-scoped automatic defaults.
     "VLLM_MACH_MXFP8_SWIGLU_QUANT": lambda: (
         os.getenv("VLLM_MACH_MXFP8_SWIGLU_QUANT", "0") == "1"
     ),
