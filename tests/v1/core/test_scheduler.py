@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 from concurrent.futures import Future
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -383,6 +384,167 @@ def test_schedule_prefills_gating(has_running: bool):
     # No running work to protect (or cadence now open): the prefill is admitted.
     assert "new0" in output.num_scheduled_tokens
     assert any(r.req_id == "new0" for r in output.scheduled_new_reqs)
+
+
+def _make_gdn_coalescing_scheduler(running_count: int, async_scheduling: bool = False):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=8192,
+        async_scheduling=async_scheduling,
+    )
+    ids = [f"run{i}" for i in range(running_count)]
+    for request in create_requests(
+        num_requests=running_count, num_tokens=8, req_ids=ids
+    ):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(ids)},
+            sampled_token_ids=[[0] for _ in ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler._gdn_prefill_coalescing = True
+    return scheduler, ids
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_gdn_prefill_coalescing_defers_one_step_and_admits_waiter(
+    async_scheduling: bool,
+):
+    scheduler, ids = _make_gdn_coalescing_scheduler(8, async_scheduling)
+    (waiting,) = create_requests(num_requests=1, num_tokens=8, req_ids=["wait"])
+    scheduler.add_request(waiting)
+    deferred = scheduler.schedule()
+    assert "wait" not in deferred.num_scheduled_tokens
+    assert all(req_id in deferred.num_scheduled_tokens for req_id in ids)
+    assert waiting.status == RequestStatus.WAITING
+
+    released = scheduler.schedule()
+    assert "wait" in released.num_scheduled_tokens
+    assert any(request.req_id == "wait" for request in released.scheduled_new_reqs)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_gdn_prefill_coalescing_admits_requests_that_arrive_together(
+    async_scheduling: bool,
+):
+    scheduler, _ = _make_gdn_coalescing_scheduler(8, async_scheduling)
+    first, second = create_requests(
+        num_requests=2, num_tokens=8, req_ids=["first", "second"]
+    )
+    scheduler.add_request(first)
+    deferred = scheduler.schedule()
+    assert "first" not in deferred.num_scheduled_tokens
+    scheduler.add_request(second)
+    released = scheduler.schedule()
+    assert {"first", "second"}.issubset(released.num_scheduled_tokens)
+
+
+@pytest.mark.parametrize("running_count,waiting_count", [(4, 1), (8, 2)])
+def test_gdn_prefill_coalescing_does_not_delay_other_batch_shapes(
+    running_count: int, waiting_count: int
+):
+    scheduler, _ = _make_gdn_coalescing_scheduler(running_count)
+    waiting_ids = [f"wait{i}" for i in range(waiting_count)]
+    for request in create_requests(
+        num_requests=waiting_count, num_tokens=8, req_ids=waiting_ids
+    ):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert all(req_id in output.num_scheduled_tokens for req_id in waiting_ids)
+
+
+def _supported_gdn_coalescing_config():
+    return SimpleNamespace(
+        use_v2_model_runner=True,
+        num_speculative_tokens=0,
+        lora_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3_5",
+                quantization_config={
+                    "quant_method": "compressed-tensors",
+                    "format": "nvfp4-pack-quantized",
+                },
+            ),
+            hf_text_config=SimpleNamespace(hidden_size=1024, num_hidden_layers=24),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, mamba_cache_mode="align"
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False),
+    )
+
+
+def test_gdn_prefill_coalescing_respects_flag_and_device(monkeypatch):
+    from vllm.v1.core.sched.scheduler import _enable_gdn_prefill_coalescing
+
+    config = _supported_gdn_coalescing_config()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_name", lambda *_: "NVIDIA GeForce RTX 5090"
+    )
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", False)
+    assert not _enable_gdn_prefill_coalescing(config)
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", True)
+    assert _enable_gdn_prefill_coalescing(config)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_: "other device")
+    assert not _enable_gdn_prefill_coalescing(config)
+
+    def unavailable_device(*_):
+        raise RuntimeError("device unavailable")
+
+    monkeypatch.setattr(torch.cuda, "get_device_name", unavailable_device)
+    assert not _enable_gdn_prefill_coalescing(config)
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("", "use_v2_model_runner", False),
+        ("", "num_speculative_tokens", 1),
+        ("", "lora_config", True),
+        ("", "kv_transfer_config", True),
+        ("", "ec_transfer_config", True),
+        ("", "model_config", None),
+        ("model_config.hf_config", "model_type", "other"),
+        ("model_config.hf_config", "quantization_config", None),
+        ("model_config.hf_config", "quantization_config", {"format": "fp8"}),
+        ("model_config.hf_text_config", "hidden_size", 2048),
+        ("model_config.hf_text_config", "num_hidden_layers", 28),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("cache_config", "enable_prefix_caching", False),
+        ("cache_config", "mamba_cache_mode", "none"),
+        ("compilation_config", "cudagraph_mm_encoder", True),
+    ],
+)
+def test_gdn_prefill_coalescing_rejects_untested_configs(
+    monkeypatch, section: str, field: str, value
+):
+    from vllm.v1.core.sched.scheduler import _enable_gdn_prefill_coalescing
+
+    config = _supported_gdn_coalescing_config()
+    target = config
+    for name in filter(None, section.split(".")):
+        target = getattr(target, name)
+    setattr(target, field, value)
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", True)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_name", lambda *_: "NVIDIA GeForce RTX 5090"
+    )
+    assert not _enable_gdn_prefill_coalescing(config)
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):

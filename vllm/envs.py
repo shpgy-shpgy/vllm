@@ -128,6 +128,7 @@ if TYPE_CHECKING:
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
+    VLLM_GDN_PREFILL_COALESCE: bool = True
     VLLM_GDN_MTP_RESET_POOL_CACHE: bool = True
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
@@ -1324,6 +1325,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "cuda",
         ["cuda", "triton"],
         case_sensitive=False,
+    ),
+    # Coalesce prefills on the validated Qwen3.5 0.8B NVFP4 / RTX 5090 path.
+    "VLLM_GDN_PREFILL_COALESCE": lambda: bool(
+        int(os.getenv("VLLM_GDN_PREFILL_COALESCE", "1"))
     ),
     "VLLM_GDN_MTP_RESET_POOL_CACHE": lambda: bool(
         int(os.getenv("VLLM_GDN_MTP_RESET_POOL_CACHE", "1"))

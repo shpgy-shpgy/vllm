@@ -72,6 +72,51 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+def _enable_gdn_prefill_coalescing(vllm_config: VllmConfig) -> bool:
+    """Enable coalescing only for the validated model and device."""
+    if (
+        not envs.VLLM_GDN_PREFILL_COALESCE
+        or not vllm_config.use_v2_model_runner
+        or vllm_config.num_speculative_tokens
+        or vllm_config.lora_config is not None
+        or vllm_config.kv_transfer_config is not None
+        or vllm_config.ec_transfer_config is not None
+    ):
+        return False
+
+    model = vllm_config.model_config
+    if model is None:
+        return False
+    hf_config = getattr(model, "hf_config", None)
+    text_config = getattr(model, "hf_text_config", None)
+    quantization = getattr(hf_config, "quantization_config", None)
+    parallel = vllm_config.parallel_config
+    cache = vllm_config.cache_config
+    if (
+        getattr(hf_config, "model_type", None) != "qwen3_5"
+        or getattr(text_config, "hidden_size", None) != 1024
+        or getattr(text_config, "num_hidden_layers", None) != 24
+        or not isinstance(quantization, dict)
+        or quantization.get("quant_method") != "compressed-tensors"
+        or quantization.get("format") != "nvfp4-pack-quantized"
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or not cache.enable_prefix_caching
+        or cache.mamba_cache_mode != "align"
+        or vllm_config.compilation_config.cudagraph_mm_encoder
+    ):
+        return False
+
+    import torch
+
+    try:
+        return torch.cuda.get_device_name() == "NVIDIA GeForce RTX 5090"
+    except (AssertionError, OSError, RuntimeError):
+        logger.info("GDN prefill coalescing unavailable; using default scheduling.")
+        return False
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -312,6 +357,13 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        self._gdn_prefill_coalescing = _enable_gdn_prefill_coalescing(vllm_config)
+        self._gdn_last_deferred_request_id: str | None = None
+        if self._gdn_prefill_coalescing:
+            logger.info(
+                "Enabled GDN prefill coalescing for Qwen3.5 0.8B NVFP4; "
+                "set VLLM_GDN_PREFILL_COALESCE=0 to disable."
+            )
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -503,7 +555,31 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _coalesce_gdn_prefill(self) -> bool:
+        """Defer a lone waiting prefill for at most one scheduling step."""
+        if (
+            len(self.running) < 8
+            or len(self.waiting) != 1
+            or self.skipped_waiting
+            or self.prefill_capacity_bound
+            or any(request.is_prefill_chunk for request in self.running)
+        ):
+            self._gdn_last_deferred_request_id = None
+            return False
+
+        request_id = self.waiting.peek_request().request_id
+        if request_id == self._gdn_last_deferred_request_id:
+            self._gdn_last_deferred_request_id = None
+            return False
+        self._gdn_last_deferred_request_id = request_id
+        return True
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self._gdn_prefill_coalescing:
+            if throttle_prefills:
+                self._gdn_last_deferred_request_id = None
+            else:
+                throttle_prefills = self._coalesce_gdn_prefill()
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -1170,12 +1246,8 @@ class Scheduler(SchedulerInterface):
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
                     )
                 if self._sched_tt_debug:
-                    queued_ts = self._sched_tt_queued_ts.pop(
-                        request.request_id, -1.0
-                    )
-                    wait = (
-                        scheduled_timestamp - queued_ts if queued_ts >= 0 else -1.0
-                    )
+                    queued_ts = self._sched_tt_queued_ts.pop(request.request_id, -1.0)
+                    wait = scheduled_timestamp - queued_ts if queued_ts >= 0 else -1.0
                     logger.info(
                         "SCHED_TT SCHEDULED req=%s t=%.6f step=%d wait=%.4f "
                         "new_tokens=%d waiting=%d running=%d status=%s",
