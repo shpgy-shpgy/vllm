@@ -118,6 +118,8 @@ def dense_auto_config(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(envs, "_mach_dense_defaults", False)
     monkeypatch.setattr(envs, "_mach_dense_fp16_defaults", False)
+    monkeypatch.setattr(envs, "_mach_dense_bf16_defaults", False)
+    monkeypatch.setattr(envs, "_mach_dense_bf16_gdn_defaults", False)
     monkeypatch.setattr(warmup, "find_spec", lambda _: object())
     monkeypatch.setattr(warmup.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(warmup.current_platform, "is_device_capability", lambda _: True)
@@ -240,6 +242,121 @@ def test_dense_auto_refreshes_cached_worker_defaults(dense_auto_config, state_dt
         envs.disable_envs_cache()
 
 
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_dense_auto_bf16_keeps_stock_gdn(
+    monkeypatch, dense_auto_config, prefix_caching
+):
+    """BF16 enables the compatible bundle without selecting FP16/FP32 GDN kernels."""
+    from vllm import envs
+    from vllm.config import CompilationMode, CUDAGraphMode
+    from vllm.mach.mxfp6 import warmup
+
+    config = dense_auto_config
+    config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
+    monkeypatch.setattr(
+        warmup, "find_spec", lambda name: None if name == "vllm_mach_gdn" else object()
+    )
+    monkeypatch.setattr(warmup, "_dense_bf16_gdn_wheel_available", lambda: False)
+    warmup.configure_dense_defaults(config)
+
+    assert config.additional_config["mach_dense_auto"] is True
+    assert config.cache_config.mamba_ssm_cache_dtype == "bfloat16"
+    assert config.compilation_config.mode == CompilationMode.NONE
+    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    assert not envs.VLLM_MACH_GDN_PERSISTENT
+    assert not envs.VLLM_MACH_GDN_BA_OVERLAP
+    assert envs.VLLM_MACH_FUSED_GDN_QUANT == "0"
+    assert envs.VLLM_MACH_FUSED_SWIGLU_QUANT == "1"
+    assert envs.VLLM_MACH_FUSED_AR_QUANT == "1"
+    assert envs.VLLM_SM120_OWNER_PREFILL
+    assert envs.VLLM_SM120_LOSSLESS_PREFILL
+
+    envs.set_mach_dense_defaults(False)
+    warmup.activate_dense_defaults(config)
+    assert not envs.VLLM_MACH_GDN_PERSISTENT
+    assert envs.VLLM_SM120_OWNER_PREFILL
+    envs.set_mach_dense_defaults(False)
+
+
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_dense_auto_bf16_enables_gdn_with_matching_wheel(
+    monkeypatch, dense_auto_config, prefix_caching
+):
+    from vllm import envs
+    from vllm.mach.mxfp6 import warmup
+
+    config = dense_auto_config
+    config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    config.cache_config.enable_prefix_caching = prefix_caching
+    config.cache_config.mamba_cache_mode = "align" if prefix_caching else "none"
+    monkeypatch.setattr(warmup, "_dense_bf16_gdn_wheel_available", lambda: True)
+    warmup.configure_dense_defaults(config)
+    assert config.additional_config["mach_dense_auto"] is True
+    assert config.additional_config["mach_dense_bf16_gdn"] is True
+    assert envs.VLLM_MACH_GDN_PERSISTENT
+    assert envs.VLLM_MACH_GDN_BA_OVERLAP
+    assert envs.VLLM_MACH_FUSED_GDN_QUANT == "1"
+    envs.set_mach_dense_defaults(False)
+    warmup.activate_dense_defaults(config)
+    assert envs.VLLM_MACH_GDN_PERSISTENT
+    assert envs.VLLM_MACH_GDN_BA_OVERLAP
+    assert envs.VLLM_MACH_FUSED_GDN_QUANT == "1"
+    envs.set_mach_dense_defaults(False)
+
+
+def test_dense_bf16_gdn_worker_defaults_refresh_env_cache(
+    monkeypatch, dense_auto_config
+):
+    from vllm import envs
+    from vllm.mach.mxfp6 import warmup
+
+    config = dense_auto_config
+    config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    monkeypatch.setattr(warmup, "_dense_bf16_gdn_wheel_available", lambda: True)
+    envs.enable_envs_cache()
+    try:
+        assert not envs.VLLM_MACH_GDN_PERSISTENT
+        warmup.configure_dense_defaults(config)
+        assert envs.VLLM_MACH_GDN_PERSISTENT
+        assert envs.VLLM_MACH_GDN_BA_OVERLAP
+        assert envs.VLLM_MACH_FUSED_GDN_QUANT == "1"
+        warmup.activate_dense_defaults(SimpleNamespace(additional_config={}))
+        assert not envs.VLLM_MACH_GDN_PERSISTENT
+        assert not envs.VLLM_MACH_GDN_BA_OVERLAP
+        assert envs.VLLM_MACH_FUSED_GDN_QUANT == "0"
+    finally:
+        envs.disable_envs_cache()
+
+
+@pytest.mark.parametrize(
+    "wheel_state", ["old", "wrong_digest", "wrong_geometry", "valid"]
+)
+def test_dense_bf16_gdn_wheel_admission(monkeypatch, wheel_state):
+    import sys
+
+    from vllm.mach.mxfp6 import warmup
+    from vllm.mach.mxfp6.gdn import persistent
+
+    geometry = [5120, 48, 5120, 8, 24, 128, 4, 3, 17]
+    manifest = {
+        "bf16_kernel_sha256": "expected",
+        "entries": [{"geometry": geometry}],
+    }
+    if wheel_state == "old":
+        manifest.pop("bf16_kernel_sha256")
+    elif wheel_state == "wrong_digest":
+        manifest["bf16_kernel_sha256"] = "other"
+    elif wheel_state == "wrong_geometry":
+        manifest["entries"] = [{"geometry": [2048, 32, 4096, 8, 16, 128, 4, 3, 17]}]
+    monkeypatch.setitem(
+        sys.modules, "vllm_mach_gdn", SimpleNamespace(validate=lambda: manifest)
+    )
+    monkeypatch.setattr(persistent, "_bf16_kernel_digest", lambda: "expected")
+    assert warmup._dense_bf16_gdn_wheel_available() == (wheel_state == "valid")
+
+
 @pytest.mark.parametrize(
     "flag",
     [
@@ -269,7 +386,6 @@ def test_dense_auto_respects_explicit_disable(monkeypatch, dense_auto_config, fl
 @pytest.mark.parametrize(
     "parent,name,value",
     [
-        ("cache_config", "mamba_ssm_cache_dtype", "bfloat16"),
         ("cache_config", "enable_prefix_caching", True),
         ("cache_config", "mamba_cache_mode", "all"),
         ("cache_config", "use_replayssm", True),
@@ -390,6 +506,30 @@ def test_paths_are_disjoint_and_dtype_guarded(rows, dtype):
     assert actual == expected
 
 
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 24, 32, 64])
+def test_dense_bf16_paths_are_geometry_gated(rows):
+    actual = select_path(
+        rows,
+        torch.bfloat16,
+        metadata(rows),
+        persistent=True,
+        overlap=True,
+        dense_bf16=True,
+    )
+    expected = (
+        "persistent"
+        if rows in (1, 2, 4, 8)
+        else "overlap"
+        if rows in (16, 24, 32)
+        else None
+    )
+    assert actual == expected
+    assert (
+        select_path(rows, torch.bfloat16, metadata(rows), persistent=True, overlap=True)
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -478,19 +618,39 @@ def test_persistent_state_dtype_is_part_of_jit_and_scratch_key():
     weight = torch.empty(5120, 4)
     al = torch.empty(24)
     keys = []
-    for dtype in (torch.float32, torch.float16):
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
         state = torch.empty(8, 24, 128, 128, dtype=dtype)
         key = persistent._geometry_from_tensors(x, ba, qkv, weight, conv, al, state)
         keys.append(key)
     assert keys[0][:-1] == keys[1][:-1]
     assert keys[0][-1] == 32 and keys[1][-1] == 16
+    assert keys[2][-1] == 17
+    assert len(set(keys)) == 3
     assert persistent._scratch_key(keys[0], x, conv) != persistent._scratch_key(
         keys[1], x, conv
     )
-    with pytest.raises(ValueError, match="FP16 or FP32"):
+    with pytest.raises(ValueError, match="FP16, FP32 or Dense BF16"):
         persistent._geometry_from_tensors(
-            x, ba, qkv, weight, conv, al, state.bfloat16()
+            x, ba, qkv, weight, conv, al, state.to(torch.int8)
         )
+
+
+def test_moe_bf16_persistent_remains_unsupported():
+    from vllm.mach.mxfp6.gdn import persistent
+    from vllm.mach.mxfp6.gdn.jit import gen_gdn_fused_decode_module
+
+    with pytest.raises(ValueError, match="Dense27B TP2 only"):
+        persistent._geometry_from_tensors(
+            torch.empty(4, 2048),
+            torch.empty(2048, 32),
+            torch.empty(4, 4096),
+            torch.empty(4096, 4),
+            torch.empty(8, 4096, 3),
+            torch.empty(16),
+            torch.empty(8, 16, 128, 128, dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="Dense27B TP2 only"):
+        gen_gdn_fused_decode_module(2048, 32, 4096, 8, 16, 128, 4, 3, 17)
 
 
 @pytest.mark.parametrize(
@@ -545,13 +705,15 @@ def test_graph_readiness_does_not_reuse_dense_geometry(monkeypatch):
 
 @pytest.mark.parametrize("hidden, heads", [(5120, 24), (2048, 16)])
 @pytest.mark.parametrize("rows", [4, 16, 24, 32])
-@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16])
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.float16, torch.bfloat16])
 @torch.inference_mode()
 def test_gpu_adapter_matches_native_decode(
     monkeypatch, hidden, heads, rows, state_dtype
 ):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
         pytest.skip("requires SM120")
+    if state_dtype == torch.bfloat16 and hidden != 5120:
+        pytest.skip("BF16 GDN is admitted for Dense27B only")
     import vllm.forward_context
     from vllm.mach.mxfp6.gdn_decode import _forward
     from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first

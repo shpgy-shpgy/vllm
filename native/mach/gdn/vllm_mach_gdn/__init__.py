@@ -45,13 +45,14 @@ def validate():
     return manifest
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=5)
 def load(geometry: tuple, kernel_sha256: str):
     """Load exactly the requested geometry; incompatible wheels never JIT."""
     import tvm_ffi
 
     manifest = validate()
-    if manifest["kernel_sha256"] != kernel_sha256:
+    digest_key = "bf16_kernel_sha256" if geometry[-1] == 17 else "kernel_sha256"
+    if manifest.get(digest_key) != kernel_sha256:
         raise RuntimeError(
             "GDN wheel kernel differs from vLLM source; rebuild the wheel"
         )

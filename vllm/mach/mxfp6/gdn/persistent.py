@@ -97,9 +97,23 @@ def _geometry_from_tensors(
     conv_width = int(conv_weight.shape[1])
     conv_state_len = int(conv_state.shape[2])
     h_q = (qkv_dim - hv * d) // (2 * d)
-    if ssm_state.dtype not in (torch.float16, torch.float32):
-        raise ValueError("persistent GDN requires FP16 or FP32 SSM")
-    state_bits = 16 if ssm_state.dtype == torch.float16 else 32
+    if ssm_state.dtype == torch.bfloat16:
+        if (hidden, n_ba, qkv_dim, h_q, hv, d, conv_width, conv_state_len) != (
+            5120,
+            48,
+            5120,
+            8,
+            24,
+            128,
+            4,
+            3,
+        ):
+            raise ValueError("BF16 persistent GDN supports Dense27B TP2 only")
+        state_bits = 17
+    elif ssm_state.dtype in (torch.float16, torch.float32):
+        state_bits = 16 if ssm_state.dtype == torch.float16 else 32
+    else:
+        raise ValueError("persistent GDN requires FP16, FP32 or Dense BF16 SSM")
     return (hidden, n_ba, qkv_dim, h_q, hv, d, conv_width, conv_state_len, state_bits)
 
 
@@ -107,6 +121,17 @@ def _geometry_from_tensors(
 def _kernel_digest():
     source = Path(__file__).with_name("gdn_fused_decode_sm120.cu")
     return hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _bf16_kernel_digest():
+    source_dir = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in ("gdn_fused_decode_sm120.cu", "gdn_fused_decode_sm120_bf16.cu"):
+        data = (source_dir / name).read_bytes()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
 
 
 def _get_module(geometry: tuple):
@@ -128,7 +153,8 @@ def _get_module(geometry: tuple):
 
             module = gen_gdn_fused_decode_module(*geometry).build_and_load()
         else:
-            module = vllm_mach_gdn.load(geometry, _kernel_digest())
+            digest = _bf16_kernel_digest() if geometry[-1] == 17 else _kernel_digest()
+            module = vllm_mach_gdn.load(geometry, digest)
             from vllm.logger import init_logger
 
             init_logger(__name__).info(
@@ -301,9 +327,10 @@ def launch_count() -> int:
 
 def _geometry_tag(geometry: tuple) -> str:
     hidden, n_ba, qkv_dim, h_q, hv, d, conv_width, conv_state_len, state_bits = geometry
+    state_name = "bf16" if state_bits == 17 else f"fp{state_bits}"
     return (
         f"sm120_persistent_b_dynamic_h{hidden}_nba{n_ba}_qkv{qkv_dim}"
-        f"_hq{h_q}_hv{hv}_d{d}_w{conv_width}_s{conv_state_len}_fp{state_bits}"
+        f"_hq{h_q}_hv{hv}_d{d}_w{conv_width}_s{conv_state_len}_{state_name}"
     )
 
 

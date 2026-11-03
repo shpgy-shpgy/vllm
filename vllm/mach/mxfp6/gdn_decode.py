@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native Qwen 27B dense / 35B MoE TP2 GDN decode paths, prepared before profiling.
 
-Persistent uses FP32 or FP16 SSM at physical M1/2/4/8. BA overlap uses M16/24/32
-with FP32 or FP16 SSM. Prefill, speculative, mixed and unsupported calls
-retain the original vLLM method. Shared persistent scratch assumes vLLM's
-serialized worker execution, including CUDA Graph replay.
+Persistent uses FP32/FP16 SSM, or Dense27B BF16 SSM, at physical M1/2/4/8.
+BA overlap uses M16/24/32 for those state types. Prefill, speculative, mixed
+and unsupported calls retain the original vLLM method. Shared persistent
+scratch assumes serialized worker execution, including CUDA Graph replay.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def stats() -> dict:
     return dict(_STATS)
 
 
-def select_path(rows, state_dtype, metadata, *, persistent, overlap):
+def select_path(rows, state_dtype, metadata, *, persistent, overlap, dense_bf16=False):
     if (
         metadata is None
         or metadata.spec_sequence_masks is not None
@@ -43,17 +43,12 @@ def select_path(rows, state_dtype, metadata, *, persistent, overlap):
         or metadata.non_spec_state_indices_tensor is None
     ):
         return None
-    if (
-        persistent
-        and rows in PERSISTENT_ROWS
-        and state_dtype in (torch.float32, torch.float16)
-    ):
+    supported_state = state_dtype in (torch.float32, torch.float16) or (
+        dense_bf16 and state_dtype == torch.bfloat16
+    )
+    if persistent and rows in PERSISTENT_ROWS and supported_state:
         return "persistent"
-    if (
-        overlap
-        and rows in OVERLAP_ROWS
-        and state_dtype in (torch.float16, torch.float32)
-    ):
+    if overlap and rows in OVERLAP_ROWS and supported_state:
         return "overlap"
     return None
 
@@ -123,7 +118,12 @@ def _forward(
         return original(hidden_states)
     conv, state = layer.kv_cache
     path = select_path(
-        rows, state.dtype, md, persistent=persistent, overlap=aux is not None
+        rows,
+        state.dtype,
+        md,
+        persistent=persistent,
+        overlap=aux is not None,
+        dense_bf16=(hidden, heads, qkv_dim) == (5120, 24, 5120),
     )
     if path is None or conv.dtype != torch.bfloat16:
         return original(hidden_states)
@@ -250,7 +250,10 @@ def prepare(model):
             continue
         if not is_native_linear(layer.in_proj_qkvz):
             continue
-        if layer.get_state_dtype()[1] not in (torch.float16, torch.float32):
+        state_dtype = layer.get_state_dtype()[1]
+        if state_dtype not in (torch.float16, torch.float32, torch.bfloat16):
+            continue
+        if state_dtype == torch.bfloat16 and _layer_geometry(layer) != (5120, 24, 5120):
             continue
         device = layer.in_proj_ba.weight.device
         if device.type != "cuda" or torch.cuda.get_device_capability(device) != (

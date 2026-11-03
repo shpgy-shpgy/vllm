@@ -50,6 +50,18 @@ def gen_gdn_fused_decode_module(
     hence one module.  The kernel stays B-dynamic -- batch size, the query
     scale and the conv-state strides remain runtime parameters.
     """
+    bf16_state = state_bits == 17
+    if bf16_state and (
+        hidden,
+        n_ba,
+        qkv_dim,
+        h_q,
+        hv,
+        d,
+        conv_width,
+        conv_state_len,
+    ) != (5120, 48, 5120, 8, 24, 128, 4, 3):
+        raise ValueError("BF16 persistent GDN supports Dense27B TP2 only")
     geometry = {
         "HIDDEN": hidden,
         "N_BA": n_ba,
@@ -59,12 +71,21 @@ def gen_gdn_fused_decode_module(
         "D": d,
         "CONV_WIDTH": conv_width,
         "CONV_STATE_LEN": conv_state_len,
-        "STATE_BITS": state_bits,
+        "STATE_BITS": 16 if bf16_state else state_bits,
     }
     suffix = "_".join(f"{key.lower()}{value}" for key, value in geometry.items())
+    if bf16_state:
+        suffix += "_bf16"
     return gen_jit_spec(
         f"mach_gdn_state_v2_sm120_{suffix}",
-        [_GDN_FUSED_DECODE_KERNEL_DIR / "gdn_fused_decode_sm120.cu"],
+        [
+            _GDN_FUSED_DECODE_KERNEL_DIR
+            / (
+                "gdn_fused_decode_sm120_bf16.cu"
+                if bf16_state
+                else "gdn_fused_decode_sm120.cu"
+            )
+        ],
         extra_cuda_cflags=sm120a_nvcc_flags
         + [f"-DFI_GDN_{key}={value}" for key, value in geometry.items()],
     )

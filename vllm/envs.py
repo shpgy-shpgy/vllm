@@ -458,6 +458,8 @@ def use_mega_aot_artifact():
 
 _mach_dense_defaults = False
 _mach_dense_fp16_defaults = False
+_mach_dense_bf16_defaults = False
+_mach_dense_bf16_gdn_defaults = False
 _mach_mxfp8_defaults: dict[str, Any] = {}
 
 
@@ -474,17 +476,31 @@ def mach_mxfp8_native_policy() -> str:
     return "" if value == "0" else value
 
 
-def set_mach_dense_defaults(enabled: bool, *, fp16: bool = False) -> None:
+def set_mach_dense_defaults(
+    enabled: bool, *, fp16: bool = False, bf16: bool = False, bf16_gdn: bool = False
+) -> None:
     """Set process-local model defaults without exporting them to other engines."""
-    global _mach_dense_defaults, _mach_dense_fp16_defaults
+    global _mach_dense_defaults, _mach_dense_fp16_defaults, _mach_dense_bf16_defaults
+    global _mach_dense_bf16_gdn_defaults
     _mach_dense_defaults = enabled
     _mach_dense_fp16_defaults = enabled and fp16
+    _mach_dense_bf16_defaults = enabled and bf16
+    _mach_dense_bf16_gdn_defaults = enabled and bf16 and bf16_gdn
     if hasattr(__getattr__, "cache_clear"):
         __getattr__.cache_clear()
 
 
 def mach_dense_default() -> str:
     return "1" if _mach_dense_defaults else "0"
+
+
+def mach_dense_gdn_default() -> str:
+    return (
+        "1"
+        if _mach_dense_defaults
+        and (not _mach_dense_bf16_defaults or _mach_dense_bf16_gdn_defaults)
+        else "0"
+    )
 
 
 def env_with_choices(
@@ -2313,19 +2329,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # explicit VLLM_MACH_GDN_ORDERED=0 remains a hard opt-out.
     "VLLM_MACH_GDN_ORDERED": lambda: os.getenv("VLLM_MACH_GDN_ORDERED", "1") == "1",
     "VLLM_MACH_GDN_PERSISTENT": lambda: (
-        os.getenv("VLLM_MACH_GDN_PERSISTENT", mach_dense_default()) == "1"
+        os.getenv("VLLM_MACH_GDN_PERSISTENT", mach_dense_gdn_default()) == "1"
     ),
     "VLLM_MACH_GDN_REQUIRE_PRECOMPILED": lambda: (
         os.getenv("VLLM_MACH_GDN_REQUIRE_PRECOMPILED", "0") == "1"
     ),
     "VLLM_MACH_GDN_BA_OVERLAP": lambda: (
-        os.getenv("VLLM_MACH_GDN_BA_OVERLAP", mach_dense_default()) == "1"
+        os.getenv("VLLM_MACH_GDN_BA_OVERLAP", mach_dense_gdn_default()) == "1"
     ),
     "VLLM_MACH_FUSED_SWIGLU_QUANT": lambda: env_with_choices(
         "VLLM_MACH_FUSED_SWIGLU_QUANT", mach_dense_default(), ["0", "1", "auto"]
     )(),
     "VLLM_MACH_FUSED_GDN_QUANT": lambda: env_with_choices(
-        "VLLM_MACH_FUSED_GDN_QUANT", mach_dense_default(), ["0", "1", "auto"]
+        "VLLM_MACH_FUSED_GDN_QUANT", mach_dense_gdn_default(), ["0", "1", "auto"]
     )(),
     "VLLM_MACH_FUSED_AR_QUANT": lambda: env_with_choices(
         "VLLM_MACH_FUSED_AR_QUANT", mach_dense_default(), ["0", "1", "auto"]

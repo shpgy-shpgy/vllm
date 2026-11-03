@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build the four validated TVM-FFI GDN modules before deployment."""
+"""Build precompiled TVM-FFI GDN modules before deployment."""
 
 import hashlib
 import json
@@ -58,11 +58,12 @@ class BuildGDN(build_py):
             ("dense27b", 5120, 48, 5120, 24),
             ("moe35b", 2048, 32, 4096, 16),
         ):
-            for bits in (16, 32):
+            for bits in (16, 32, 17) if model == "dense27b" else (16, 32):
                 geometry = (hidden, n_ba, qkv_dim, 8, hv, 128, 4, 3, bits)
                 spec = generator(*geometry)
                 spec.build(verbose=True)
-                filename = f"{model}_fp{bits}.so"
+                state_name = "bf16" if bits == 17 else f"fp{bits}"
+                filename = f"{model}_{state_name}.so"
                 destination = library_dir / filename
                 shutil.copy2(spec.jit_library_path, destination)
                 entries.append(
@@ -73,9 +74,15 @@ class BuildGDN(build_py):
                         "cuda_flags": spec.extra_cuda_cflags,
                     }
                 )
+        bf16_digest = hashlib.sha256()
+        for path in (source, source_dir / "gdn_fused_decode_sm120_bf16.cu"):
+            data = path.read_bytes()
+            bf16_digest.update(len(data).to_bytes(8, "big"))
+            bf16_digest.update(data)
         manifest = {
             "abi": "mach-gdn-sm120-v1",
             "kernel_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "bf16_kernel_sha256": bf16_digest.hexdigest(),
             "source_commit": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=repo, text=True
             ).strip(),
@@ -95,7 +102,7 @@ class BuildGDN(build_py):
 
 setup(
     name="vllm-mach-gdn",
-    version="0.1.0a1",
+    version="0.1.0a3",
     description="Precompiled SM120 TP2 persistent GDN, Dense27B and MoE35B",
     packages=["vllm_mach_gdn"],
     package_data={"vllm_mach_gdn": ["manifest.json", "lib/*.so"]},

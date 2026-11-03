@@ -216,7 +216,33 @@ def activate_dense_defaults(config) -> None:
     envs.set_mach_dense_defaults(
         enabled,
         fp16=enabled and config.cache_config.mamba_ssm_cache_dtype == "float16",
+        bf16=enabled and config.cache_config.mamba_ssm_cache_dtype == "bfloat16",
+        bf16_gdn=enabled and extra.get("mach_dense_bf16_gdn") is True,
     )
+
+
+def _dense_bf16_gdn_wheel_available() -> bool:
+    """A missing or incompatible wheel leaves the partial Dense bundle active."""
+    try:
+        import vllm_mach_gdn
+
+        from .gdn.persistent import _bf16_kernel_digest
+
+        manifest = vllm_mach_gdn.validate()
+        geometry = (5120, 48, 5120, 8, 24, 128, 4, 3, 17)
+        return manifest.get("bf16_kernel_sha256") == _bf16_kernel_digest() and any(
+            tuple(entry["geometry"]) == geometry for entry in manifest["entries"]
+        )
+    except (
+        ImportError,
+        OSError,
+        RuntimeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ):
+        return False
 
 
 def configure_dense_defaults(config) -> None:
@@ -226,6 +252,7 @@ def configure_dense_defaults(config) -> None:
     if not isinstance(extra, dict):
         return
     extra.pop("mach_dense_auto", None)
+    extra.pop("mach_dense_bf16_gdn", None)
     if not envs.VLLM_MACH_DENSE_AUTO or any(
         os.getenv(flag) == "0" for flag in DENSE_FLAGS
     ):
@@ -266,7 +293,7 @@ def configure_dense_defaults(config) -> None:
         and config.lora_config is None
         and config.kv_transfer_config is None
         and config.use_v2_model_runner
-        and state_dtype in ("float32", "float16")
+        and state_dtype in ("float32", "float16", "bfloat16")
         and config.cache_config.mamba_cache_dtype in ("auto", "bfloat16")
         and config.cache_config.mamba_cache_mode
         == ("align" if config.cache_config.enable_prefix_caching else "none")
@@ -285,20 +312,28 @@ def configure_dense_defaults(config) -> None:
         and current_platform.is_device_capability(120)
     ):
         return
-    modules = (
-        "vllm_mach_gdn",
+    modules: tuple[str, ...] = (
         "mach_ar_norm_ext",
         "mach_owner_prefill_ext",
         "mach_lossless_prefill_direct_ext",
         "mach_lossless_prefill_long_ext",
     )
+    if state_dtype != "bfloat16":
+        modules += ("vllm_mach_gdn",)
     if any(find_spec(name) is None for name in modules):
         init_logger(__name__).warning_once(
-            "Dense auto optimizations skipped: install the GDN, AR norm, owner "
-            "and lossless prefill wheels. Keeping the original compilation config."
+            "Dense auto optimizations skipped: install the required Mach native "
+            "wheels. Keeping the original compilation config."
         )
         return
     extra["mach_dense_auto"] = True
+    if state_dtype == "bfloat16":
+        if _dense_bf16_gdn_wheel_available():
+            extra["mach_dense_bf16_gdn"] = True
+        else:
+            init_logger(__name__).info(
+                "Dense BF16 GDN wheel unavailable; retaining the partial bundle"
+            )
     config.compilation_config.mode = CompilationMode.NONE
     config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     activate_dense_defaults(config)
@@ -308,7 +343,7 @@ def configure_dense_defaults(config) -> None:
         "compilation=NONE, CUDA graphs=FULL_DECODE_ONLY. "
         "Set VLLM_MACH_DENSE_AUTO=0 to keep the original configuration.",
         state_dtype,
-        ", ".join(DENSE_FLAGS),
+        ", ".join(f"{name}={getattr(envs, name)}" for name in DENSE_FLAGS),
         config.cache_config.enable_prefix_caching,
         config.cache_config.mamba_cache_mode,
     )
