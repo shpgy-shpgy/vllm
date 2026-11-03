@@ -102,7 +102,8 @@ async def serve_http(
 
     loop = asyncio.get_running_loop()
 
-    watchdog_task = loop.create_task(watchdog_loop(server, app.state.engine_client))
+    engine_client = app.state.engine_client
+    watchdog_task = loop.create_task(watchdog_loop(server, engine_client))
     server_task = loop.create_task(server.serve(sockets=[sock] if sock else None))
 
     ssl_cert_refresher = (
@@ -133,7 +134,6 @@ async def serve_http(
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
 
-        engine_client = app.state.engine_client
         timeout = engine_client.vllm_config.shutdown_timeout
         mode = "abort" if timeout == 0 else "drain"
 
@@ -159,6 +159,15 @@ async def serve_http(
 
     try:
         await server_task
+        if (
+            envs.VLLM_XID_MONITOR == "fail"
+            and not envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+            and not shutdown_event.is_set()
+            and engine_client is not None
+            and engine_client.errored
+            and not engine_client.is_running
+        ):
+            raise RuntimeError("Engine stopped unexpectedly; see previous error logs")
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]

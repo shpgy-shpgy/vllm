@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_xid_monitor import XidMonitor
 
 
 class AsyncIntermediateTensors(IntermediateTensors):
@@ -253,6 +254,7 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+        self.xid_monitor: XidMonitor | None = None
 
     def _get_sleep_mode_backend(self) -> "SleepModeBackend":
         if self._sleep_mode_backend is None:
@@ -457,6 +459,11 @@ class Worker(WorkerBase):
             )
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
+
+            if current_platform.is_cuda() and envs.VLLM_XID_MONITOR != "off":
+                from vllm.v1.worker.gpu_xid_monitor import start_xid_monitor
+
+                self.xid_monitor = start_xid_monitor(self.device, envs.VLLM_XID_MONITOR)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -1552,6 +1559,9 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        if xid_monitor := getattr(self, "xid_monitor", None):
+            xid_monitor.stop()
+
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.

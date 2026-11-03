@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     VLLM_BATCH_INVARIANT: bool = False
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
+    VLLM_XID_MONITOR: Literal["off", "log", "fail"] = "fail"
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
     VLLM_USE_PRECOMPILED: bool = False
@@ -751,6 +752,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset disables the check. See `torch.cuda.set_sync_debug_mode`.
     "VLLM_GPU_SYNC_CHECK": env_with_choices(
         "VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]
+    ),
+    # Monitor NVML Xid events for the GPU used by each CUDA worker.
+    # "fail" (default) exits the worker for Xids in FATAL_XIDS, "log" only
+    # reports events, and "off" disables monitoring. Monitoring starts after
+    # CUDA device initialization.
+    # Events are GPU-wide; other processes on the same GPU can trigger them.
+    "VLLM_XID_MONITOR": env_with_choices(
+        "VLLM_XID_MONITOR", "fail", ["off", "log", "fail"]
     ),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs
