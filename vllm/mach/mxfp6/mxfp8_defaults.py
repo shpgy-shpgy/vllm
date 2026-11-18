@@ -124,7 +124,7 @@ def activate(worker):
         0,
     ):
         return
-    defaults = {"VLLM_MACH_MXFP8_SWIGLU_QUANT": True}
+    defaults: dict[str, bool | str] = {"VLLM_MACH_MXFP8_SWIGLU_QUANT": True}
     if size == "0.8b":
         if not getattr(worker.vllm_config.model_config, "mach_qwen35_08b", False):
             return
@@ -235,39 +235,3 @@ def activate_head(worker):
     init_logger(__name__).info(
         "Mach auto head uses approximate NVFP4 candidate scoring, not BF16 equivalence"
     )
-
-
-def activate_graph(worker):
-    """Apply the original exact-2048 policy when its graph was captured."""
-    if getattr(worker, "_mach_auto_size", None) not in ("2b", "4b"):
-        return
-    if "VLLM_MACH_MXFP8_GRAPH_POLICY" in os.environ:
-        return
-    runner = worker.model_runner
-    if (
-        worker._mach_auto_size == "4b"
-        and getattr(runner, "kv_cache_dtype", None) == torch.bfloat16
-    ):
-        return
-    from vllm.compilation.cuda_graph import CUDAGraphWrapper
-    from vllm.config import CUDAGraphMode
-
-    cfg = worker.vllm_config
-    manager = runner.cudagraph_manager
-    if (
-        manager is None
-        or not manager._graphs_captured
-        or manager.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
-    ):
-        return
-    entries = [
-        entry
-        for wrapper in list(CUDAGraphWrapper._all_instances)
-        if wrapper.vllm_config is cfg
-        and wrapper.runtime_mode == CUDAGraphMode.PIECEWISE
-        for desc, entry in wrapper.concrete_cudagraph_entries.items()
-        if desc.num_tokens == 2048
-    ]
-    if entries and all(entry.cudagraph is not None for entry in entries):
-        worker._mach_auto_defaults["VLLM_MACH_MXFP8_GRAPH_POLICY"] = True
-        envs.set_mach_mxfp8_defaults(worker._mach_auto_defaults)

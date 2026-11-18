@@ -412,6 +412,83 @@ def test_schedule(enable_prefix_caching: bool, prompt_logprobs: int | None):
         assert scheduler.running[i] == request
 
 
+def test_hybrid_decode_reuses_slots_until_a_block_boundary():
+    """Real scheduling keeps KV blocks stable on eligible decode steps."""
+    block_size = 8
+    base = create_scheduler(
+        block_size=block_size,
+        max_model_len=128,
+        max_num_batched_tokens=64,
+        enable_prefix_caching=True,
+    )
+    config = base.vllm_config
+    config.cache_config.mamba_cache_mode = "align"
+    kv_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=config,
+        kv_cache_config=kv_config,
+        structured_output_manager=StructuredOutputManager(config),
+        block_size=block_size,
+        hash_block_size=block_size,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=19,
+        max_tokens=32,
+        ignore_eos=True,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+    reused = 0
+    for token in range(24):
+        can_reuse = request.request_id in (
+            scheduler.kv_cache_manager.coordinator.reusable_decode_requests(
+                scheduler.running
+            )
+        )
+        previous_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        output = scheduler.schedule()
+        if can_reuse:
+            assert output.num_scheduled_tokens[request.request_id] == 1
+            assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == (
+                previous_blocks
+            )
+            reused += 1
+        sampled = [token + 200] if request.num_computed_tokens >= 19 else []
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                req_id_to_index={request.request_id: 0},
+                sampled_token_ids=[sampled],
+            ),
+        )
+    assert 0 < reused < 24
+
+
 def test_pooling_chunked_prefill_can_finish_at_max_model_len():
     scheduler = create_scheduler(
         max_num_seqs=1, max_model_len=8, max_num_batched_tokens=4, runner="pooling"

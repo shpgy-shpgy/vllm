@@ -430,6 +430,23 @@ def test_async_copy_to_np_does_not_alias_reused_buffer():
     assert snapshot.tolist() == [0, 0, 0, 0]
 
 
+def test_mach_logit_geometry_retains_correct_immutable_prefixes():
+    from vllm.mach.mxfp6.input_geometry import build_logit_geometry
+
+    geometry = build_logit_geometry(64, torch.device("cpu"))
+    retained = []
+    for n in (1, 4, 16, 64, 4, 0):
+        cpu, gpu, positions = geometry[n]
+        assert cpu.tolist() == list(range(n + 1))
+        assert gpu.tolist() == list(range(n + 1))
+        assert positions.tolist() == [0] * n
+        assert gpu.dtype == positions.dtype == torch.int32
+        retained.append((gpu, gpu.clone(), positions, positions.clone()))
+    for gpu, expected_gpu, positions, expected_positions in retained:
+        assert torch.equal(gpu, expected_gpu)
+        assert torch.equal(positions, expected_positions)
+
+
 @pytest.mark.parametrize(
     ("draft_dtype", "expected_dtype"),
     [("auto", "auto"), ("bfloat16", "bfloat16"), (None, "fp8_e4m3")],

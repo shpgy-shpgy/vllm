@@ -1451,9 +1451,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_MACH_MXFP8_HEAD_AUDIT": lambda: os.getenv("VLLM_MACH_MXFP8_HEAD_AUDIT", "0")
     == "1",
+    # Retained only to report that the legacy graph policy is ignored.
     "VLLM_MACH_MXFP8_GRAPH_POLICY": lambda: os.getenv(
-        "VLLM_MACH_MXFP8_GRAPH_POLICY",
-        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_GRAPH_POLICY") else "0",
+        "VLLM_MACH_MXFP8_GRAPH_POLICY", "0"
     )
     == "1",
     "VLLM_MACH_MXFP8_KV_SCALE_PROFILE": lambda: os.getenv(

@@ -1415,14 +1415,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # No draft token scheduled (common case).
             total_num_draft_tokens = 0
             total_num_logits = num_reqs
-            cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_reqs + 1, device=self.device, dtype=torch.int32
-            )
+            geometry = getattr(self, "_mach_simple_logit_geometry", None)
+            if geometry is None:
+                cu_num_logits_np = np.arange(num_reqs + 1, dtype=np.int32)
+                cu_num_logits = torch.arange(
+                    num_reqs + 1, device=self.device, dtype=torch.int32
+                )
+                expanded_local_pos = torch.zeros(
+                    num_reqs, dtype=torch.int32, device=self.device
+                )
+            else:
+                cu_num_logits_np, cu_num_logits, expanded_local_pos = geometry[num_reqs]
             expanded_idx_mapping = idx_mapping
-            expanded_local_pos = torch.zeros(
-                num_reqs, dtype=torch.int32, device=self.device
-            )
         else:
             num_draft_tokens_per_req = batch_req_state.num_draft_tokens_np
             if num_draft_tokens_per_req is None:
@@ -1772,17 +1776,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.draft_tokens,
             output_unique_token_ids=(
                 self.sampler.penalties_state.output_unique_token_ids
-                if self.is_last_pp_rank
+                if self.is_last_pp_rank and self.sampler is not None
                 else None
             ),
             num_output_unique_tokens=(
                 self.sampler.penalties_state.num_output_unique_tokens
-                if self.is_last_pp_rank
+                if self.is_last_pp_rank and self.sampler is not None
                 else None
             ),
             presence_penalty=(
                 self.sampler.penalties_state.presence_penalty.gpu
-                if self.is_last_pp_rank
+                if self.is_last_pp_rank and self.sampler is not None
                 else None
             ),
         )

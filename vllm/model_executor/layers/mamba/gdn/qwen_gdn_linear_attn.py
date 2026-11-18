@@ -1632,8 +1632,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         FlashInfer builds separate kernels for its context-parallel route (few
         sequences) and its regular route, each with and without checkpoint
-        output. A single sequence under ``use_cp="auto"`` takes the CP route
-        wherever the heuristic can pick it; ``use_cp=False`` forces the other.
+        output and indexed states. A single sequence under ``use_cp="auto"``
+        takes the CP route wherever the heuristic can pick it; ``use_cp=False``
+        forces the other.
         """
         checkpoint_buffers: list[torch.Tensor | None] = [None]
         if self._exports_checkpoints:
@@ -1641,10 +1642,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 self._checkpoint_buffer_spec
             )
             checkpoint_buffers.append(state_checkpoints[:1])
+        state_indices_options: list[torch.Tensor | None] = [None]
+        if (
+            self._use_indexed_prefill_state
+            and q.dtype == torch.bfloat16
+            and state.dtype == torch.bfloat16
+            and tuple(q.shape[-2:]) == (16, 128)
+            and tuple(state.shape[1:]) == (16, 128, 128)
+        ):
+            state_indices_options.append(
+                torch.zeros(1, device=q.device, dtype=torch.int32)
+            )
         cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
-        for use_cp, state_checkpoints in itertools.product(
-            ("auto", False), checkpoint_buffers
+        for use_cp, state_checkpoints, state_indices in itertools.product(
+            ("auto", False), checkpoint_buffers, state_indices_options
         ):
             has_checkpoint = state_checkpoints is not None
             fi_chunk_gated_delta_rule(
@@ -1661,6 +1673,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 state_checkpoints=state_checkpoints,
                 checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
                 checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
+                state_indices=state_indices,
             )
 
     def _forward_core_rocm(
@@ -2043,7 +2056,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 prefill_output = core_attn_out[prefill_start:num_actual_tokens]
             indexed_prefill_state = (
                 getattr(self, "_use_indexed_prefill_state", False)
-                and plan is None
                 and spec_sequence_masks is None
                 and query_non_spec.dtype == torch.bfloat16
                 and tuple(query_non_spec.shape[-2:]) == (16, 128)
@@ -2061,7 +2073,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 initial_state = ssm_state[prefill_state_indices]
                 initial_state[~prefill_has_initial_state, ...] = 0
 
-            if indexed_prefill_state:
+            if indexed_prefill_state and plan is None:
                 core_attn_out_non_spec, last_recurrent_state = (
                     fi_chunk_gated_delta_rule(
                         q=query_non_spec,
@@ -2133,6 +2145,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     state_checkpoints=state_checkpoints,
                     checkpoint_cu_starts=plan.cu_starts,
                     checkpoint_every_n_tokens=plan.every_n_tokens,
+                    state_indices=(
+                        prefill_state_indices if indexed_prefill_state else None
+                    ),
                     output=prefill_output,
                 )
                 assert attn_metadata.checkpoint is not None

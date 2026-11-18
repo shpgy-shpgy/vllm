@@ -134,6 +134,11 @@ or `VLLM_MACH_MXFP8_COMPILE_CHOICES=1`; only matching generated kernels use
 those recipes. `VLLM_MACH_MOE_PROJECTION_TUNING=1` enables the original
 qualified Qwen3.5-35B TP2 projection configuration table.
 
+The former `VLLM_MACH_MXFP8_GRAPH_POLICY` setting no longer changes CUDA graph
+dispatch. vLLM selects a compatible captured graph for each batch, including
+padded PIECEWISE graphs for prefill tails. Existing capture-size settings remain
+in effect. Setting the legacy variable to `1` logs that it is ignored.
+
 In V1, **chunked prefill is enabled by default whenever possible**. With chunked prefill enabled, the scheduling policy prioritizes decode requests. It batches all pending decode requests before scheduling any prefill operations. When there are available tokens in the `max_num_batched_tokens` budget, it schedules pending prefills. If a pending prefill request cannot fit into `max_num_batched_tokens`, it automatically chunks it.
 
 This policy has two benefits:

@@ -157,6 +157,16 @@ class SingleTypeKVCacheManager(ABC):
             tuple[str, int, KVCacheBlock, int]
         ] = []
 
+    def can_reuse_decode_slot(self, request_id: str, pos: int, processed: int) -> bool:
+        """Check the existing allocation for a running full-attention decode."""
+        blocks = self.req_to_blocks.get(request_id)
+        return (
+            blocks is not None
+            and len(blocks) == pos // self.block_size + 1
+            and not blocks[-1].is_null
+            and request_id not in self._partial_hit_reqs
+        )
+
     @classmethod
     def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
         return sum(blk.ref_cnt == 0 and not blk.is_null for blk in blocks)
@@ -1426,6 +1436,21 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
 
 
 class MambaManager(SingleTypeKVCacheManager):
+    def can_reuse_decode_slot(self, request_id: str, pos: int, processed: int) -> bool:
+        if not super().can_reuse_decode_slot(request_id, pos, processed):
+            return False
+        blocks = self.req_to_blocks[request_id]
+        first_live = (processed - 1) // self.block_size
+        if self.mamba_cache_mode != "align":
+            return first_live <= 0 or blocks[first_live - 1].is_null
+        last = self.last_state_block_idx.get(request_id)
+        return (
+            request_id in self._allocated_block_reqs
+            and request_id not in self._checkpoints
+            and first_live <= self._num_retired_blocks.get(request_id, 0)
+            and (last is None or last >= first_live or blocks[last].is_null)
+        )
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @property
@@ -1450,6 +1475,8 @@ class MambaManager(SingleTypeKVCacheManager):
         # Mamba checkpoints follow Eagle's global replay boundary.
         self.drop_eagle_checkpoint_block = False
         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
+        # Checkpoint position and reserved block index for the current allocation.
+        self._checkpoints: dict[str, tuple[int, int]] = {}
         if self.mamba_cache_mode == "align":
             # Mapping from request ID to the index of the block
             # allocated in the previous step
@@ -1457,9 +1484,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._num_retired_blocks: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
-            # checkpoint position and reserved block index for the current
-            # allocation.
-            self._checkpoints: dict[str, tuple[int, int]] = {}
             # Requests that registered their own last-prompt-boundary partial
             # tail (producers). A later CoW hands its private copy to the
             # connector; a request that finishes first hands off this table
@@ -1634,27 +1658,20 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> None:
         assert isinstance(self.kv_cache_spec, MambaSpec)
 
-        super().remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
-        )
-        if self.mamba_cache_mode == "align":
-            # `last_state_block_idx` refers to the block index allocated two steps ago.
-            # The block allocated in the previous step is used to copy Mamba states
-            # into the block allocated in the current step; the earlier block is
-            # no longer needed and should be freed here.
-            last_state_block_idx = self.last_state_block_idx.get(request_id)
-            # Blocks allocated during prefill may be non-contiguous. Use
-            # `last_state_block_idx` to free the appropriate block and replace it
-            # with a null block.
-            if (
-                last_state_block_idx is not None
-                and last_state_block_idx
-                < cdiv(processed_computed_tokens, self.block_size) - 1
-            ):
-                blocks = self.req_to_blocks[request_id]
-                if blocks[last_state_block_idx] != self._null_block:
-                    self.block_pool.free_blocks([blocks[last_state_block_idx]])
-                    blocks[last_state_block_idx] = self._null_block
+        if self.mamba_cache_mode != "align":
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
+        first_live = (processed_computed_tokens - 1) // self.block_size
+        if first_live > self._num_retired_blocks.get(request_id, 0):
+            self._remove_blocks_in_range(request_id, 0, first_live)
+        # Prefill can allocate a non-contiguous state below the retirement cursor.
+        last_state_block_idx = self.last_state_block_idx.get(request_id)
+        if last_state_block_idx is not None and last_state_block_idx < first_live:
+            blocks = self.req_to_blocks[request_id]
+            if not blocks[last_state_block_idx].is_null:
+                self.block_pool.free_blocks([blocks[last_state_block_idx]])
+                blocks[last_state_block_idx] = self._null_block
 
     def _needs_internal_checkpoint(
         self,
@@ -1745,6 +1762,17 @@ class MambaManager(SingleTypeKVCacheManager):
                 - len(new_computed_blocks)
                 - len(self.req_to_blocks[request_id])
             )
+            # A single token cannot straddle an internal prefill checkpoint.
+            # A running decode already inside its state block needs no allocation.
+            if (
+                num_new_blocks <= 0
+                and num_tokens == total_computed_tokens + 1
+                and not new_computed_blocks
+                and request_id not in self._partial_hit_reqs
+            ):
+                if not apply_admission_cap:
+                    self._checkpoints.pop(request_id, None)
+                return num_new_blocks
             has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
@@ -1984,6 +2012,14 @@ class MambaManager(SingleTypeKVCacheManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
+        # Once past the prompt only a new full block or an explicitly allocated
+        # prefill checkpoint can publish a Mamba state.
+        if (
+            num_tokens > request.num_prompt_tokens
+            and num_tokens // self.block_size <= num_cached_blocks_before
+            and request.request_id not in self._checkpoints
+        ):
+            return
         super().cache_blocks(
             request,
             num_tokens,

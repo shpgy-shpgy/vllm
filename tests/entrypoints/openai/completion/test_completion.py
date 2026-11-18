@@ -45,6 +45,20 @@ async def client(server):
         yield async_client
 
 
+def test_legacy_mach_graph_policy_does_not_override_server():
+    """A legacy flag must not prevent ordinary serving or alter graph setup."""
+    args = ["--max-model-len", "128", "--max-num-seqs", "4", "--enforce-eager"]
+    env = {"VLLM_MACH_MXFP8_GRAPH_POLICY": "1", "VLLM_USE_V2_MODEL_RUNNER": "1"}
+    with (
+        RemoteOpenAIServer(MODEL_NAME, args, env_dict=env) as server,
+        server.get_client() as client,
+    ):
+        result = client.completions.create(
+            model=MODEL_NAME, prompt="Hello", max_tokens=2, temperature=0
+        )
+    assert result.usage.completion_tokens == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_name",

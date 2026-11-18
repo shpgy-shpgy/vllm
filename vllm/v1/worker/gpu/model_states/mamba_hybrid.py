@@ -183,6 +183,9 @@ class MambaHybridModelState(DefaultModelState):
     ) -> tuple[list[int], MambaSpec]:
         if self._mamba_spec is None:
             mamba_groups = get_mamba_groups(kv_cache_config)
+            # Shared metadata needs each group's aligned indices on replay.
+            if any(len(group_ids) > 1 for group_ids in mamba_groups.values()):
+                self._gdn_index_fusion_supported = False
             mamba_spec = next(iter(mamba_groups))
             assert all(
                 spec.block_size == mamba_spec.block_size
@@ -319,8 +322,11 @@ class MambaHybridModelState(DefaultModelState):
             # A prompt tail the scheduler padded with placeholder drafts must run
             # as a spec-decode row: the prefill kernels can't roll them back.
             is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
-        is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
-        is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
+        is_prefilling = torch.from_numpy(is_prefilling_np)
+        if num_reqs > input_batch.num_reqs:
+            is_prefilling = torch.nn.functional.pad(
+                is_prefilling, (0, num_reqs - input_batch.num_reqs)
+            )
         # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
         # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
         # compute them during actual (non-capture) forward execution.

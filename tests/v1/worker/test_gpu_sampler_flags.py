@@ -86,6 +86,52 @@ def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     assert not sampler.needs_logits_processing[3]
 
 
+def test_mach_sampler_refresh_tracks_admission_and_unsupported_requests():
+    from vllm.config import VllmConfig
+    from vllm.mach.mxfp6.sampler_metadata import install_sampler
+
+    req_states = RequestState(
+        max_num_reqs=4,
+        max_model_len=64,
+        max_num_batched_tokens=16,
+        num_speculative_steps=0,
+        vocab_size=VOCAB_SIZE,
+        device=DEVICE,
+    )
+    sampler = Sampler(
+        vllm_config=VllmConfig(),
+        max_num_reqs=4,
+        vocab_size=VOCAB_SIZE,
+        device=DEVICE,
+        req_states=req_states,
+    )
+    assert install_sampler(sampler, req_states)
+    assert not install_sampler(sampler, req_states)
+    req_states.add_request("static", 2, [1, 2], 0, 8)
+    index = req_states.req_id_to_index["static"]
+    sampler.add_request(index, SamplingParams(temperature=0.5, top_k=8))
+    sampler.apply_staged_writes()
+    stable_ptr = sampler.sampling_states.temperature.gpu.data_ptr()
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.data_ptr() == stable_ptr
+    assert sampler.sampling_states.temperature.gpu[index].item() == 0.5
+
+    req_states.add_request("logprobs", 2, [1, 2], 0, 8)
+    other = req_states.req_id_to_index["logprobs"]
+    sampler.add_request(other, SamplingParams(temperature=0.75, logprobs=1))
+    sampler.apply_staged_writes()
+    first_ptr = sampler.sampling_states.temperature.gpu.data_ptr()
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.data_ptr() != first_ptr
+    assert sampler.sampling_states.temperature.gpu[other].item() == 0.75
+
+    req_states.remove_request("logprobs")
+    sampler.apply_staged_writes()
+    stable_ptr = sampler.sampling_states.temperature.gpu.data_ptr()
+    sampler.apply_staged_writes()
+    assert sampler.sampling_states.temperature.gpu.data_ptr() == stable_ptr
+
+
 class _GateProcessor(LogitsProcessor):
     """Reports a fixed admission decision from add_request()."""
 

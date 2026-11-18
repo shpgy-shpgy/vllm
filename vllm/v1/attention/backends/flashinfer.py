@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with FlashInfer."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -1377,9 +1378,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         qo_indptr_cpu: torch.Tensor,
         num_decodes: int,
         num_decode_tokens: int,
+        max_query_len: int | None = None,
     ) -> tuple[int, torch.Tensor | None, list[int] | None]:
         """Return the query width, ragged offsets, and effective query lengths."""
-        if num_decodes == 0 or num_decode_tokens == 0:
+        if max_query_len == 1 or num_decodes == 0 or num_decode_tokens == 0:
             return 1, None, None
 
         if not self.use_xqa:
@@ -2023,7 +2025,11 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     ]
                 q_len_per_req, q_cu_seq_lens, ragged_q_lens = (
                     self._compute_decode_query_lens(
-                        qo_indptr, qo_indptr_cpu, num_decodes, num_decode_tokens
+                        qo_indptr,
+                        qo_indptr_cpu,
+                        num_decodes,
+                        num_decode_tokens,
+                        common_attn_metadata.max_query_len,
                     )
                 )
                 decode_mask = None
@@ -2212,7 +2218,7 @@ class FlashInferImpl(AttentionImpl):
             num_heads, num_kv_heads, is_prefill=False
         )
         vllm_config = get_current_vllm_config_or_none()
-        self._small_batch_attention = None
+        self._small_batch_attention: Callable[..., Any] | None = None
         self._use_small_batch_attention = (
             envs.VLLM_SMALL_BATCH_ATTN
             and not envs.VLLM_BATCH_INVARIANT

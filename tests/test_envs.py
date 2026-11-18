@@ -704,3 +704,17 @@ def test_mach_mxfp8_worker_defaults_clear_cached_values(monkeypatch):
         assert envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY == ""
     finally:
         envs.set_mach_mxfp8_defaults({})
+
+
+def test_legacy_mach_graph_policy_has_no_automatic_default(monkeypatch):
+    """A stale Mach defaults map must not re-enable the removed graph policy."""
+    name = "VLLM_MACH_MXFP8_GRAPH_POLICY"
+    monkeypatch.delenv(name, raising=False)
+    try:
+        envs.set_mach_mxfp8_defaults({name: True})
+        assert not envs.VLLM_MACH_MXFP8_GRAPH_POLICY
+        monkeypatch.setenv(name, "1")
+        envs.set_mach_mxfp8_defaults({})
+        assert envs.VLLM_MACH_MXFP8_GRAPH_POLICY
+    finally:
+        envs.set_mach_mxfp8_defaults({})

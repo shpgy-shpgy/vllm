@@ -252,3 +252,83 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
             assert actual_final.data_ptr() == actual_state.data_ptr()
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
             torch.testing.assert_close(actual_storage, storage, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not (
+        (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
+        )
+        and _flashinfer_supports_indexed_prefill_state()
+    ),
+    reason="Indexed FlashInfer GDN checkpoints need a supported CUDA device.",
+)
+@pytest.mark.parametrize("use_cp", [False, True])
+@pytest.mark.parametrize(
+    ("query_lens", "offsets"),
+    [([200, 50, 300], [128, 0, 192]), ([1300, 64, 2800], [1152, 0, 2304])],
+)
+def test_indexed_prefill_with_checkpoints_matches_packed_state(
+    use_cp, query_lens, offsets
+):
+    """Cached and fresh rows preserve outputs, final states, and checkpoints."""
+    torch.manual_seed(0)
+    device = "cuda"
+    every, starts, _ = plan_flashinfer_checkpoints(offsets, query_lens)
+    starts_per_sequence = [0]
+    for length in query_lens:
+        starts_per_sequence.append(starts_per_sequence[-1] + length)
+    cu_seqlens = torch.tensor(starts_per_sequence, device=device)
+    total = sum(query_lens)
+    q = F.normalize(torch.randn(1, total, 16, 128, device=device), dim=-1).bfloat16()
+    k = F.normalize(torch.randn_like(q).float(), dim=-1).bfloat16()
+    v = torch.randn_like(q)
+    g = F.logsigmoid(torch.randn(1, total, 16, device=device))
+    beta = torch.sigmoid(torch.randn(1, total, 16, device=device))
+    indices = torch.tensor([4, 1, 3], device=device, dtype=torch.int32)
+    stride = 286720
+    packed_storage = torch.randn(6 * stride, device=device).bfloat16()
+    indexed_storage = packed_storage.clone()
+    shape = (6, 16, 128, 128)
+    strides = (stride, 16384, 128, 1)
+    packed_pool = packed_storage.as_strided(shape, strides)
+    indexed_pool = indexed_storage.as_strided(shape, strides)
+    packed_checkpoints = torch.empty(starts[-1], 16, 128, 128, device=device)
+    indexed_checkpoints = torch.empty_like(packed_checkpoints)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        checkpoint_cu_starts=torch.tensor(starts, device=device),
+        checkpoint_every_n_tokens=every,
+        use_cp=use_cp,
+    )
+    for flags in ([False, True, False], [True, True, True], [True, False, True]):
+        has_initial = torch.tensor(flags, device=device)
+        packed = packed_pool[indices]
+        packed[~has_initial] = 0
+        expected, final = fi_chunk_gated_delta_rule(
+            initial_state=packed, state_checkpoints=packed_checkpoints, **kwargs
+        )
+        packed_pool[indices] = final.bfloat16()
+
+        zero_uninitialized_states(indexed_pool, indices, has_initial)
+        actual, final_pool = fi_chunk_gated_delta_rule(
+            initial_state=indexed_pool,
+            state_indices=indices,
+            state_checkpoints=indexed_checkpoints,
+            **kwargs,
+        )
+        assert final_pool.data_ptr() == indexed_pool.data_ptr()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(indexed_storage, packed_storage, atol=0, rtol=0)
+        torch.testing.assert_close(
+            indexed_checkpoints, packed_checkpoints, atol=0, rtol=0
+        )

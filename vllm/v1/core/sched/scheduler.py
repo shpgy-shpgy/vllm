@@ -874,6 +874,13 @@ class Scheduler(SchedulerInterface):
             defer_prefills = True
 
         # First, schedule the RUNNING requests.
+        reusable_decode = (
+            self.kv_cache_manager.coordinator.reusable_decode_requests(self.running)
+            if self.connector is None
+            and self.vllm_config.speculative_config is None
+            and not self.num_lookahead_tokens
+            else ()
+        )
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -993,7 +1000,17 @@ class Scheduler(SchedulerInterface):
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
+                new_blocks: KVCacheBlocks | None
                 while True:
+                    if num_new_tokens == 1 and request.request_id in reusable_decode:
+                        # Publication uses finalized tokens even when this step
+                        # keeps its existing allocation and block table.
+                        self.kv_cache_manager.cache_blocks(
+                            request,
+                            min(request.num_computed_tokens + 1, request.num_tokens),
+                        )
+                        new_blocks = self.kv_cache_manager.empty_kv_cache_blocks
+                        break
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,

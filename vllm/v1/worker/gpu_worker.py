@@ -575,6 +575,10 @@ class Worker(WorkerBase):
             alloc_context=lambda: self._maybe_get_memory_pool_context("workspace"),
         )
         self.model_runner: GPUModelRunner = self._make_model_runner()
+        if getattr(self, "_mach_auto_size", None) == "2b":
+            from vllm.mach.mxfp6.input_geometry import install as install_geometry
+
+            install_geometry(self)
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)
@@ -702,10 +706,14 @@ class Worker(WorkerBase):
             if envs.VLLM_MACH_GDN_PERSISTENT or envs.VLLM_MACH_GDN_BA_OVERLAP:
                 from vllm.mach.mxfp6.gdn_decode import prepare as prepare_mach_gdn
 
-                allocated_before = torch.cuda.memory_allocated(self.device)
+                allocated_before = torch.accelerator.memory.memory_allocated(
+                    self.device
+                )
                 prepare_mach_gdn(self.model_runner.get_model())
                 self.model_runner.model_memory_usage += max(
-                    0, torch.cuda.memory_allocated(self.device) - allocated_before
+                    0,
+                    torch.accelerator.memory.memory_allocated(self.device)
+                    - allocated_before,
                 )
             if envs.VLLM_MACH_FUSED_AR_QUANT != "0":
                 from vllm.mach.mxfp6.ar_norm import prepare as prepare_fused_ar
@@ -743,7 +751,7 @@ class Worker(WorkerBase):
 
         from vllm.mach.mxfp6.mxfp8_defaults import activate_head
 
-        allocated_before = torch.cuda.memory_allocated(self.device)
+        allocated_before = torch.accelerator.memory.memory_allocated(self.device)
         activate_head(self)
         if envs.VLLM_MACH_MXFP8_KV_SCALE_PROFILE:
             from vllm.mach.mxfp6 import kv_scales
@@ -759,7 +767,7 @@ class Worker(WorkerBase):
 
             greedy_head.prepare(self)
         self.model_runner.model_memory_usage += max(
-            0, torch.cuda.memory_allocated(self.device) - allocated_before
+            0, torch.accelerator.memory.memory_allocated(self.device) - allocated_before
         )
 
         if has_ec_transfer():
@@ -1298,13 +1306,11 @@ class Worker(WorkerBase):
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
 
-        from vllm.mach.mxfp6.mxfp8_defaults import activate_graph
-
-        activate_graph(self)
         if envs.VLLM_MACH_MXFP8_GRAPH_POLICY:
-            from vllm.mach.mxfp6 import graph_policy
-
-            graph_policy.install(self)
+            logger.warning_once(
+                "VLLM_MACH_MXFP8_GRAPH_POLICY is ignored: the legacy Mach "
+                "large-tail graph policy was removed. Using vLLM graph dispatch."
+            )
         if envs.VLLM_MACH_FP8_COMPILE_MODE:
             from vllm.mach.fp8 import compile_choices
 
@@ -1315,9 +1321,9 @@ class Worker(WorkerBase):
                 receipt["required_bindings"],
             )
         if envs.VLLM_MACH_MXFP8_COMPILE_CHOICES:
-            from vllm.mach.mxfp6 import compile_choices
+            from vllm.mach.mxfp6 import compile_choices as mxfp8_compile_choices
 
-            receipt = compile_choices.verify_coverage(require_complete=False)
+            receipt = mxfp8_compile_choices.verify_coverage(require_complete=False)
             logger.info(
                 "Mach MXFP8 compiler recipes: %d matched, %d original sites",
                 sum(receipt["semantic_hits"].values()),
@@ -1335,6 +1341,10 @@ class Worker(WorkerBase):
             from vllm.mach.mxfp6 import head_audit
 
             head_audit.install(self)
+        if getattr(self, "_mach_auto_size", None) == "2b":
+            from vllm.mach.mxfp6.sampler_metadata import install as install_sampler
+
+            install_sampler(self)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

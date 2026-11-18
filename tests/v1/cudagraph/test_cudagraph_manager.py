@@ -369,7 +369,7 @@ def test_speculator_capture_preserves_decode_query_bounds(
         num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]
     )
 
-    def capture(self, create_forward_fn, progress_bar_desc):
+    def capture(self, create_forward_fn, progress_bar_desc, capture_stream_warmup):
         for warmup in (True, False):
             create_forward_fn(desc, warmup)(desc.cg_mode)
 
@@ -635,7 +635,7 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     forward = MagicMock()
     replayed_widths: list[int] = []
 
-    def capture(manager, create_forward_fn, progress_bar_desc):
+    def capture(manager, create_forward_fn, progress_bar_desc, capture_stream_warmup):
         for desc in manager._capture_descs[CUDAGraphMode.FULL]:
             create_forward_fn(desc, warmup=False)(CUDAGraphMode.NONE)
             k = forward.call_args.kwargs["num_speculative_steps"]
@@ -715,28 +715,3 @@ def test_divisor_query_len_dispatch_is_unchanged(
         assert desc.cg_mode == CUDAGraphMode.FULL, num_tokens
         assert desc.num_tokens == expected, num_tokens
         assert desc.num_reqs == expected // decode_query_len, num_tokens
-
-
-@pytest.mark.parametrize("hidden,threshold", [(2048, 160), (2560, 256)])
-def test_mach_graph_policy_unpads_large_tails_and_keeps_descriptor_fields(
-    hidden, threshold
-):
-    from vllm.mach.mxfp6.graph_policy import apply_descriptor
-
-    desc = BatchExecutionDescriptor(
-        CUDAGraphMode.PIECEWISE, 2048, None, num_active_loras=0, num_ubatches=2
-    )
-    assert apply_descriptor(desc, threshold, 3, hidden_size=hidden) == desc
-    unpadded = apply_descriptor(desc, threshold + 1, 3, hidden_size=hidden)
-    assert unpadded.cg_mode == CUDAGraphMode.NONE
-    assert unpadded.num_tokens == threshold + 1
-    assert unpadded.num_reqs == 3
-    assert unpadded.num_ubatches == 2
-    assert apply_descriptor(desc, 2048, 3, hidden_size=hidden) == desc
-    with pytest.raises(RuntimeError, match="PIECEWISE2048"):
-        apply_descriptor(
-            BatchExecutionDescriptor(CUDAGraphMode.NONE, 2048, 3),
-            2048,
-            3,
-            hidden_size=hidden,
-        )
