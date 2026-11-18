@@ -461,12 +461,13 @@ class ExecuteModelState(NamedTuple):
     sample_tokens(), after execute_model() returns None."""
 
     scheduler_output: "SchedulerOutput"
-    logits: torch.Tensor
+    logits: torch.Tensor | None
     spec_decode_metadata: SpecDecodeMetadata | None
     spec_decode_common_attn_metadata: CommonAttentionMetadata | None
     hidden_states: torch.Tensor
     sample_hidden_states: torch.Tensor
     aux_hidden_states: list[torch.Tensor] | None
+    pre_sampled_output: SamplerOutput | None
     ec_connector_output: ECConnectorOutput | None
     cudagraph_stats: CUDAGraphStat | None
     slot_mappings: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None
@@ -3404,12 +3405,15 @@ class GPUModelRunner(
         self,
         logits: torch.Tensor | None,
         spec_decode_metadata: SpecDecodeMetadata | None,
+        pre_sampled_output: SamplerOutput | None = None,
     ) -> SamplerOutput:
         # Sample the next token and get logprobs if needed.
         sampling_metadata = self.input_batch.sampling_metadata
         # Update output token ids with tokens sampled in last step
         # if async scheduling and required by current sampling params.
         self.input_batch.update_async_output_token_ids()
+        if pre_sampled_output is not None:
+            return pre_sampled_output
         if spec_decode_metadata is None:
             return self.sampler(
                 logits=logits,
@@ -4187,6 +4191,7 @@ class GPUModelRunner(
                 hidden_states = model_output
                 aux_hidden_states = None
 
+            pre_sampled_output = None
             if not self.broadcast_pp_output:
                 # Common case.
                 if not get_pp_group().is_last_rank:
@@ -4205,7 +4210,27 @@ class GPUModelRunner(
                     )
 
                 sample_hidden_states = hidden_states[logits_indices]
-                logits = self.model.compute_logits(sample_hidden_states)
+                from vllm.v1.worker.gpu.vocab_parallel_sampling_v1 import try_sample
+
+                pre_sampled_output = try_sample(
+                    self, sample_hidden_states, scheduler_output, spec_decode_metadata
+                )
+                logits = None
+                if pre_sampled_output is None and (
+                    envs.VLLM_HYBRID_NVFP4_LM_HEAD
+                    or envs.VLLM_HYBRID_MXFP4_LM_HEAD
+                    or envs.VLLM_HYBRID_MXFP8_LM_HEAD
+                ):
+                    from vllm.v1.worker.gpu.hybrid_nvfp4 import try_logits_v1
+
+                    logits = try_logits_v1(
+                        self,
+                        sample_hidden_states,
+                        scheduler_output,
+                        spec_decode_metadata,
+                    )
+                if logits is None and pre_sampled_output is None:
+                    logits = self.model.compute_logits(sample_hidden_states)
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -4238,6 +4263,7 @@ class GPUModelRunner(
             hidden_states,
             sample_hidden_states,
             aux_hidden_states,
+            pre_sampled_output,
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
@@ -4289,6 +4315,7 @@ class GPUModelRunner(
             hidden_states,
             sample_hidden_states,
             aux_hidden_states,
+            pre_sampled_output,
             ec_connector_output,
             cudagraph_stats,
             slot_mappings,
@@ -4298,12 +4325,15 @@ class GPUModelRunner(
 
         # Apply structured output bitmasks if present.
         if grammar_output is not None:
+            assert pre_sampled_output is None
             apply_grammar_bitmask(
                 scheduler_output, grammar_output, self.input_batch, logits
             )
 
         with record_function_or_nullcontext("gpu_model_runner: sample"):
-            sampler_output = self._sample(logits, spec_decode_metadata)
+            sampler_output = self._sample(
+                logits, spec_decode_metadata, pre_sampled_output
+            )
 
         self._update_states_after_model_execute(
             sampler_output.sampled_token_ids, scheduler_output
@@ -6323,6 +6353,7 @@ class GPUModelRunner(
         try:
             set_cudagraph_capturing_enabled(True)
             with self._freeze_gc(), graph_capture(device=self.device):
+                self._warmup_sm120_capture_stream(capture_descs)
                 torch.accelerator.synchronize()
                 torch.accelerator.empty_cache()
 
@@ -6414,6 +6445,24 @@ class GPUModelRunner(
         return int(total_estimate)
 
     @instrument(span_name="Capture model")
+    def _warmup_sm120_capture_stream(self, capture_descs) -> None:
+        """Prepare native workspaces on the stream that owns the graphs."""
+        from vllm.model_executor.kernels.linear.mxfp6.sm120 import (
+            warmup_sm120_stream,
+        )
+
+        sizes = [desc.num_tokens for _, descs in capture_descs for desc in descs]
+        model = self.get_model()
+        warmup_sm120_stream(model, sizes)
+        if envs.VLLM_MXFP8_SM120_PREQUANT_GEMM or getattr(
+            self.vllm_config.model_config, "mach_qwen35_08b", False
+        ):
+            from vllm.model_executor.kernels.linear.mxfp8.sm120_workspace import (
+                warmup_stream,
+            )
+
+            warmup_stream(model, sizes)
+
     def capture_model(self) -> int:
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
             logger.warning(
@@ -6472,6 +6521,9 @@ class GPUModelRunner(
             )
 
         with self._freeze_gc(), graph_capture(device=self.device):
+            self._warmup_sm120_capture_stream(
+                self.cudagraph_dispatcher.get_capture_descs()
+            )
             torch.accelerator.synchronize()
             torch.accelerator.empty_cache()
             start_free_gpu_memory = torch.accelerator.get_memory_info()[0]

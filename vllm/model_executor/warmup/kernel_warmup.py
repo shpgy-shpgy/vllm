@@ -247,6 +247,27 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         max_tokens = worker.scheduler_config.max_num_batched_tokens
         deep_gemm_warmup(model, max_tokens)
 
+    from vllm.model_executor.kernels.linear.mxfp6.sm120 import warmup_sm120
+
+    native_token_sizes = [
+        1,
+        worker.scheduler_config.max_num_batched_tokens,
+        *cudagraph_capture_sizes,
+    ]
+    if worker.use_v2_model_runner:
+        manager = worker.model_runner.cudagraph_manager
+        if manager is not None:
+            native_token_sizes.extend(manager.capture_token_counts())
+    warmup_sm120(worker.get_model(), native_token_sizes)
+    if getattr(worker.vllm_config.model_config, "mach_qwen35_08b", False):
+        from vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120 import (
+            warmup_mxfp6_sm120_mxfp8_workspaces,
+        )
+
+        warmup_mxfp6_sm120_mxfp8_workspaces(
+            worker.get_model(), native_token_sizes, min_m=1
+        )
+
     b12x_warmup(worker, cudagraph_capture_sizes)
 
     minimax_m3_msa_warmup(worker)
@@ -340,6 +361,11 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
     # Tune the widest bucket set first so bounded passes reuse its configs.
     token_counts = [max_tokens]
     token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
+    if envs.VLLM_NVFP4_SM120_B12X_DECODE and any(
+        getattr(layer, "nvfp4_b12x_decode", False)
+        for layer in runner.get_model().modules()
+    ):
+        token_counts.extend(m for m in (1, 4, 16, 32, 64) if m <= max_tokens)
     return tuple(dict.fromkeys(token_counts))
 
 

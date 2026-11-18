@@ -90,6 +90,26 @@ def test_flashinfer_autotune_token_counts_are_bounded_and_deduplicated():
     assert token_counts == (32,)
 
 
+@pytest.mark.parametrize(
+    "enabled,layer_enabled,max_tokens,expected",
+    [
+        (True, True, 128, (128, 1, 4, 16, 32, 64)),
+        (True, True, 32, (32, 1, 4, 16)),
+        (True, False, 128, (128,)),
+        (False, True, 128, (128,)),
+    ],
+)
+def test_flashinfer_autotune_includes_b12x_decode_shapes(
+    monkeypatch, enabled, layer_enabled, max_tokens, expected
+):
+    monkeypatch.setenv("VLLM_NVFP4_SM120_B12X_DECODE", "1" if enabled else "0")
+    runner = _make_runner(
+        [SimpleNamespace(nvfp4_b12x_decode=layer_enabled)], max_tokens=max_tokens
+    )
+    with patch("vllm.model_executor.layers.fused_moe.MoERunner", _FakeMoERunner):
+        assert _flashinfer_autotune_token_counts(runner) == expected
+
+
 @pytest.mark.parametrize("skip_attn", [False, True])
 def test_flashinfer_autotune_uses_token_buckets_for_each_dummy_run(skip_attn):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner as V2Runner

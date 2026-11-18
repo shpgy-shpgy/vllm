@@ -9,11 +9,13 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm.model_executor.kernels.linear import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
     MarlinMxfp8LinearKernel,
+    Mxfp6Sm120Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
     init_mxfp8_linear_kernel,
 )
@@ -31,6 +33,26 @@ _MM_MXFP8_KERNELS = [
 _SUPPORTED_SHAPE = (4096, 4096)
 # (N, K): N < 128, K < 128, K % 32 != 0.
 _UNSUPPORTED_SHAPES = [(64, 4096), (4096, 64), (4096, 4112)]
+
+
+@pytest.mark.parametrize(
+    "m,n,k,expected",
+    [
+        (1, 12288, 2560, "b12x"),
+        (32, 2560, 4096, "b12x"),
+        (32, 18432, 2560, "b12x"),
+        (32, 2560, 9216, "b12x"),
+        (32, 10240, 2560, "b12x"),
+        (33, 12288, 2560, "cutlass"),
+        (64, 2560, 4096, "cutlass"),
+        (1, 4096, 4096, "cutlass"),
+    ],
+)
+def test_qwen35_mxfp8_decode_backend_selection(m, n, k, expected):
+    from vllm.utils import flashinfer
+
+    assert flashinfer._qwen35_mxfp8_backend(m, n, k) == expected
+
 
 # (N, K) with N < 128 or K < 128, which only Marlin runs.
 _MARLIN_ONLY_SHAPES = [(32, 256), (64, 256), (96, 256), (256, 64)]
@@ -59,6 +81,33 @@ def test_mm_mxfp8_kernels_accept_supported_shape(kernel_cls):
     config = Mxfp8LinearLayerConfig(weight_shape=_SUPPORTED_SHAPE)
     can_implement, reason = kernel_cls.can_implement(config)
     assert can_implement, reason
+
+
+@pytest.mark.parametrize(
+    "shape,expected",
+    [((128, 128), True), ((256, 384), True), ((129, 256), False), ((256, 96), False)],
+)
+def test_sm120_mxfp8_checks_native_weight_alignment(shape, expected):
+    config = Mxfp8LinearLayerConfig(weight_shape=shape)
+    assert Mxfp6Sm120Mxfp8LinearKernel.can_implement(config)[0] is expected
+
+
+def test_sm120_mxfp8_fake_op_describes_output():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        x = torch.empty((7, 256), dtype=torch.bfloat16)
+        weight = torch.empty((384, 256), dtype=torch.float8_e4m3fn)
+        scales = torch.empty((384 * 8,), dtype=torch.uint8)
+        out = torch.ops.vllm.mxfp6_sm120_mxfp8_gemm(x, weight, scales)
+    assert out.shape == (7, 384) and out.dtype == torch.bfloat16
+
+
+def test_sm120_mxfp8_backend_is_configurable():
+    from vllm.config.kernel import KernelConfig
+
+    config = KernelConfig(linear_backend="mxfp6_sm120")
+    assert config.linear_backend == "mxfp6_sm120"
 
 
 @pytest.mark.parametrize("kernel_cls", _MM_MXFP8_KERNELS)

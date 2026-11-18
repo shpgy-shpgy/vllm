@@ -20,8 +20,12 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
     MambaPrefillCheckpointMetadata,
 )
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    _flashinfer_supports_indexed_prefill_state,
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
+from vllm.model_executor.layers.mamba.ops.gather_initial_states import (  # noqa: E402
+    zero_uninitialized_states,
+)
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
     plan_flashinfer_checkpoints,
 )
@@ -112,7 +116,7 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
     state_checkpoints = torch.empty(
         cu_starts[-1], num_v_heads, head_dim, head_dim, device=device
     )
-    fi_chunk_gated_delta_rule(
+    prefill_kwargs = dict(
         q=q,
         k=k,
         v=v,
@@ -127,6 +131,19 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
         checkpoint_every_n_tokens=every_n_tokens,
         use_cp=use_cp,
     )
+    reference_output, reference_final_state = fi_chunk_gated_delta_rule(
+        **prefill_kwargs
+    )
+    if not use_cp and ssm_dtype == torch.bfloat16:
+        output_buffer = torch.empty_like(reference_output.squeeze(0))
+        direct_output, direct_final_state = fi_chunk_gated_delta_rule(
+            output=output_buffer, **prefill_kwargs
+        )
+        assert direct_output.data_ptr() == output_buffer.data_ptr()
+        torch.testing.assert_close(direct_output, reference_output, atol=0, rtol=0)
+        torch.testing.assert_close(
+            direct_final_state, reference_final_state, atol=0, rtol=0
+        )
 
     # The exporter sees the decode row's token in front of the prefills.
     raw_qkv = torch.randn(1 + num_tokens, conv_dim, device=device).bfloat16()
@@ -187,3 +204,51 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
     untouched = [i for i in range(num_blocks) if i not in written]
     assert not ssm_state[untouched].any()
     assert not conv_state[untouched].any()
+
+    if (
+        current_platform.is_device_capability(120)
+        and not use_cp
+        and ssm_dtype == torch.bfloat16
+        and _flashinfer_supports_indexed_prefill_state()
+    ):
+        # Compare the indexed state pool path against the previous packed
+        # gather/scatter path, including cached rows and page padding.
+        page_stride = 286720
+        storage = torch.randn(5 * page_stride, device=device, dtype=torch.bfloat16)
+        actual_storage = storage.clone()
+        shape, strides = (5, 16, 128, 128), (page_stride, 16384, 128, 1)
+        state = storage.as_strided(shape, strides)
+        actual_state = actual_storage.as_strided(shape, strides)
+        indices = torch.tensor([4, 1, 3], device=device, dtype=torch.int32)
+        q = F.normalize(torch.randn(1, 560, 16, 128, device=device), dim=-1).bfloat16()
+        k = F.normalize(torch.randn_like(q).float(), dim=-1).bfloat16()
+        v = torch.randn_like(q)
+        kwargs = dict(
+            q=q,
+            k=k,
+            v=v,
+            g=F.logsigmoid(torch.randn(1, 560, 16, device=device)),
+            beta=torch.sigmoid(torch.randn(1, 560, 16, device=device)),
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, 1, 64, 560], device=device),
+            use_qk_l2norm_in_kernel=False,
+        )
+        output_buffer = torch.empty_like(v.squeeze(0))
+        for flags in ([False, True, False], [True, True, True], [True, False, True]):
+            has_initial = torch.tensor(flags, device=device)
+            packed = state[indices]
+            packed[~has_initial] = 0
+            expected, final = fi_chunk_gated_delta_rule(initial_state=packed, **kwargs)
+            state[indices] = final.bfloat16()
+
+            zero_uninitialized_states(actual_state, indices, has_initial)
+            actual, actual_final = fi_chunk_gated_delta_rule(
+                initial_state=actual_state,
+                state_indices=indices,
+                output=output_buffer,
+                **kwargs,
+            )
+            assert actual.data_ptr() == output_buffer.data_ptr()
+            assert actual_final.data_ptr() == actual_state.data_ptr()
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            torch.testing.assert_close(actual_storage, storage, atol=0, rtol=0)

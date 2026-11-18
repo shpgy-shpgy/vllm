@@ -275,8 +275,38 @@ class QuarkMoEMethod(FusedMoEMethodBase):
         elif method_cls is QuarkOCP_MX_MoEMethod:
             # All OCP MX schemes (W4A16, W4A8, etc.) handled by QuarkOCP_MX_MoEMethod
             # Backend selection happens inside via oracle
+            native_sm120_allowed = False
+            if (
+                weight_quant_key == kMxfp6E3M2Static
+                and activation_quant_key == kMxfp8Dynamic
+                and layer_name is not None
+                and not getattr(module, "apply_router_weight_on_input", True)
+                and not getattr(module, "is_fused_checkpoint_transposed", True)
+                and all(
+                    getattr(module, name, None) is None
+                    for name in ("swiglu_limit", "swiglu_alpha", "swiglu_beta")
+                )
+            ):
+                from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (  # noqa: E501
+                    supports_sm120_w6a8,
+                )
+
+                layer_config = quant_config._find_matched_config(
+                    layer_name, type(module)
+                )
+                native_sm120_allowed = supports_sm120_w6a8(
+                    quant_config._unwrap_single_quant_config(
+                        layer_config.get("weight")
+                    ),
+                    quant_config._unwrap_single_quant_config(
+                        layer_config.get("input_tensors")
+                    ),
+                )
             return QuarkOCP_MX_MoEMethod(
-                module.moe_config, weight_quant_key, activation_quant_key
+                module.moe_config,
+                weight_quant_key,
+                activation_quant_key,
+                native_sm120_allowed=native_sm120_allowed,
             )
         elif method_cls is QuarkW8A8Mxfp8MoEMethod:
             return QuarkW8A8Mxfp8MoEMethod(
@@ -1569,6 +1599,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         kMxfp4Dynamic,
         kMxfp6E3M2Dynamic,
         kMxfp6E2M3Dynamic,
+        kMxfp8Dynamic,
         kFp8DynamicTensorSym,
         kFp8StaticTensorSym,
         None,
@@ -1584,6 +1615,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         moe: FusedMoEConfig,
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
+        native_sm120_allowed: bool = False,
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
         self.weight_dtype = next(
@@ -1591,7 +1623,11 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             for dtype, quant_key in _WEIGHT_QUANT_KEY_MAP.items()
             if quant_key == weight_quant_key
         )
-        if activation_quant_key in {kFp8DynamicTensorSym, kFp8StaticTensorSym}:
+        if activation_quant_key in {
+            kFp8DynamicTensorSym,
+            kFp8StaticTensorSym,
+            kMxfp8Dynamic,
+        }:
             self.input_dtype: str | None = "fp8"
         elif activation_quant_key is None:
             self.input_dtype = None
@@ -1624,6 +1660,28 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         self.w2_precision_config = None
 
         self.static_input_scales = activation_quant_key == kFp8StaticTensorSym
+
+        self.use_mxfp6_sm120_moe = False
+        if (
+            native_sm120_allowed
+            and weight_quant_key == kMxfp6E3M2Static
+            and activation_quant_key == kMxfp8Dynamic
+        ):
+            from vllm.model_executor.layers.fused_moe.experts.mxfp6_sm120_moe import (
+                Mxfp6Sm120Experts,
+                supports_sm120_moe,
+            )
+
+            self.use_mxfp6_sm120_moe = supports_sm120_moe(moe)
+            if self.use_mxfp6_sm120_moe:
+                self.experts_cls = Mxfp6Sm120Experts
+                self.model_type = getattr(
+                    getattr(get_current_vllm_config().model_config, "hf_config", None),
+                    "model_type",
+                    None,
+                )
+                logger.info_once("Using native mxfp6-sm120 grouped MoE backend")
+                return
 
         # Select backend based on OCP MX scheme
         if self.ocp_mx_scheme == "w_mxfp4":
@@ -1687,6 +1745,8 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             act_dtype=act_dtype,
             moe_parallel_config=moe_parallel_config,
         )
+        if self.use_mxfp6_sm120_moe:
+            return hidden_size, intermediate_size_per_partition
         # Round per-partition sizes up to each backend's requirement. Emulation is
         # handled inside the helper too (OCP MX block alignment), so no special-case.
         if self.mxfp4_backend is not None:
@@ -1824,6 +1884,35 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
     def _setup_kernel(self, layer: RoutedExperts):
         """Setup kernel using oracle functions for MXFP4 schemes (W4A16, W4A8)."""
+        if self.use_mxfp6_sm120_moe:
+            import mxfp6
+
+            from vllm.model_executor.layers.fused_moe.experts.mxfp6_sm120_moe import (
+                make_mxfp6_sm120_moe_kernel,
+                try_enable_qwen35_moe_small_batch,
+            )
+
+            num_experts = layer.w13_weight.shape[0]
+            if layer.w2_weight.shape[2] == 48 and not getattr(
+                layer, "_mxfp6_sm120_k64_weight_ready", False
+            ):
+                replace_parameter(
+                    layer, "w2_weight", mxfp6.to_mma_k64_weight(layer.w2_weight)
+                )
+                layer._mxfp6_sm120_k64_weight_ready = True
+            for name in ("w13_weight_scale", "w2_weight_scale"):
+                scales = getattr(layer, name).flatten(0, 1).contiguous()
+                replace_parameter(
+                    layer, name, mxfp6.pack_scales(scales).view(num_experts, -1)
+                )
+            try_enable_qwen35_moe_small_batch(layer)
+            self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+            assert self.moe_quant_config is not None
+            self.moe_kernel = make_mxfp6_sm120_moe_kernel(
+                self.moe_quant_config, self.moe, layer._expert_routing_tables()
+            )
+            return
+
         w13_bias = getattr(layer, "w13_bias", None)
         w2_bias = getattr(layer, "w2_bias", None)
 
@@ -1881,6 +1970,13 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
     ) -> FusedMoEQuantConfig | None:
+        if self.use_mxfp6_sm120_moe:
+            return FusedMoEQuantConfig.make(
+                weight_dtype="mxfp6_e3m2",
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+            )
+
         # For oracle-based backends (W4A16, W4A8), use make_mxfp4_moe_quant_config
         if self.mxfp4_backend not in (Mxfp4MoeBackend.NONE, Mxfp4MoeBackend.EMULATION):
             # Determine scale source based on backend type

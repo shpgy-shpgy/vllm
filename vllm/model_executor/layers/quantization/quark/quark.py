@@ -36,6 +36,9 @@ from vllm.model_executor.layers.quantization.quark.schemes import (
     QuarkW8A8Fp8PerBlock,
     QuarkW8A8Int8,
 )
+from vllm.model_executor.layers.quantization.quark.schemes.quark_ocp_mx import (
+    supports_sm120_w6a8,
+)
 from vllm.model_executor.layers.quantization.quark.utils import (
     QuarkQTensorHint,
     deep_compare,
@@ -187,6 +190,7 @@ class QuarkConfig(QuantizationConfig):
             return UnquantizedLinearMethod()
         if method_cls is QuarkLinearMethod:
             _, _, scheme_cls = self.get_scheme_cls(type(layer), prefix)
+            matched_config = self._find_matched_config(prefix, type(layer))
             scheme = self.init_scheme(
                 scheme_cls,
                 weight_quant_key=weight_quant_key,
@@ -196,9 +200,8 @@ class QuarkConfig(QuantizationConfig):
                     if scheme_cls is QuarkOCP_MX
                     else 1
                 ),
-                weight_config=self._find_matched_config(prefix, type(layer)).get(
-                    "weight"
-                ),
+                weight_config=matched_config.get("weight"),
+                input_config=matched_config.get("input_tensors"),
             )
             layer.scheme = scheme
             return QuarkLinearMethod(self)
@@ -900,6 +903,7 @@ class QuarkConfig(QuantizationConfig):
         activation_quant_key: QuantKey | None,
         scale_block_rows: int = 1,
         weight_config: dict[str, Any] | None = None,
+        input_config: dict[str, Any] | None = None,
     ) -> "QuarkScheme":
         """Construct a Quark scheme selected by get_scheme_cls."""
         if scheme_cls not in (
@@ -940,6 +944,10 @@ class QuarkConfig(QuantizationConfig):
 
         if scheme_cls is QuarkOCP_MX:
             kwargs["scale_block_rows"] = scale_block_rows
+            kwargs["native_sm120_allowed"] = supports_sm120_w6a8(
+                self._unwrap_single_quant_config(weight_config),
+                self._unwrap_single_quant_config(input_config),
+            )
 
         scheme = scheme_cls(**kwargs)
 

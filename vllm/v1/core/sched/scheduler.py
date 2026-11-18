@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -32,6 +33,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -81,6 +83,70 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+def _enable_gdn_prefill_coalescing(config: VllmConfig) -> bool:
+    if (
+        not envs.VLLM_GDN_PREFILL_COALESCE
+        or not config.use_v2_model_runner
+        or config.num_speculative_tokens
+        or config.lora_config is not None
+        or config.kv_transfer_config is not None
+        or config.ec_transfer_config is not None
+    ):
+        return False
+    model = config.model_config
+    if model is None:
+        return False
+    hf = model.hf_config
+    text = model.hf_text_config
+    quantization = getattr(hf, "quantization_config", None)
+    parallel = config.parallel_config
+    cache = config.cache_config
+    if (
+        getattr(hf, "model_type", None) != "qwen3_5"
+        or getattr(text, "hidden_size", None) != 1024
+        or getattr(text, "num_hidden_layers", None) != 24
+        or not isinstance(quantization, dict)
+        or quantization.get("quant_method") != "compressed-tensors"
+        or quantization.get("format") != "nvfp4-pack-quantized"
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.data_parallel_size != 1
+        or parallel.use_ubatching
+        or not cache.enable_prefix_caching
+        or cache.mamba_cache_mode != "align"
+        or config.compilation_config.cudagraph_mm_encoder
+    ):
+        return False
+    try:
+        return current_platform.is_cuda() and current_platform.is_device_capability(120)
+    except (AssertionError, OSError, RuntimeError):
+        logger.info("GDN prefill coalescing unavailable; using default scheduling.")
+        return False
+
+
+class _GDNPrefillCoalescer:
+    def __init__(self) -> None:
+        self.last_deferred_request_id: str | None = None
+
+    def should_defer(self, scheduler: "Scheduler") -> bool:
+        if (
+            len(scheduler.running) < 8
+            or len(scheduler.waiting) != 1
+            or scheduler.kv_holding_waiting
+            or scheduler.deferred_waiting
+            or scheduler.prefill_capacity_bound
+            or any(request.is_prefill_chunk for request in scheduler.running)
+        ):
+            self.last_deferred_request_id = None
+            return False
+        request_id = scheduler.waiting.peek_request().request_id
+        if request_id == self.last_deferred_request_id:
+            self.last_deferred_request_id = None
+            return False
+        self.last_deferred_request_id = request_id
+        return True
 
 
 class Scheduler(SchedulerInterface):
@@ -238,6 +304,8 @@ class Scheduler(SchedulerInterface):
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
         self.running: list[Request] = []
+        self._sched_tt_debug = envs.VLLM_SCHED_TT_DEBUG
+        self._sched_tt_queued_ts: dict[str, float] = {}
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -385,6 +453,16 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        self._gdn_prefill_coalescer = (
+            _GDNPrefillCoalescer()
+            if _enable_gdn_prefill_coalescing(vllm_config)
+            else None
+        )
+        if self._gdn_prefill_coalescer is not None:
+            logger.info(
+                "Enabled GDN prefill coalescing for Qwen3.5 0.8B NVFP4; "
+                "set VLLM_GDN_PREFILL_COALESCE=0 to disable."
+            )
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
@@ -697,6 +775,11 @@ class Scheduler(SchedulerInterface):
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self._gdn_prefill_coalescer is not None:
+            if throttle_prefills:
+                self._gdn_prefill_coalescer.last_deferred_request_id = None
+            else:
+                throttle_prefills = self._gdn_prefill_coalescer.should_defer(self)
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -1553,6 +1636,21 @@ class Scheduler(SchedulerInterface):
                 if self.log_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
+                    )
+                if self._sched_tt_debug:
+                    queued_ts = self._sched_tt_queued_ts.pop(request.request_id, -1.0)
+                    wait = scheduled_timestamp - queued_ts if queued_ts >= 0 else -1.0
+                    logger.info(
+                        "SCHED_TT SCHEDULED req=%s t=%.6f step=%d wait=%.4f "
+                        "new_tokens=%d waiting=%d running=%d status=%s",
+                        request.request_id,
+                        scheduled_timestamp,
+                        self.current_step,
+                        wait,
+                        num_new_tokens,
+                        len(self.waiting),
+                        len(self.running),
+                        request.status,
                     )
                 if request.status == RequestStatus.WAITING:
                     scheduled_new_reqs.append(request)
@@ -2960,6 +3058,16 @@ class Scheduler(SchedulerInterface):
                     self._set_kv_fetch_stage(request, KV_FETCH_WAITING_TO_START)
             if self.log_stats:
                 request.record_event(EngineCoreEventType.QUEUED)
+            if self._sched_tt_debug:
+                queued_ts = time.monotonic()
+                self._sched_tt_queued_ts[request.request_id] = queued_ts
+                logger.info(
+                    "SCHED_TT QUEUED req=%s t=%.6f waiting=%d running=%d",
+                    request.request_id,
+                    queued_ts,
+                    len(self.waiting),
+                    len(self.running),
+                )
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -3032,6 +3140,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        self._sched_tt_queued_ts.pop(request.request_id, None)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

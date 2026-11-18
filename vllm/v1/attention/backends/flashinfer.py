@@ -108,6 +108,31 @@ FP4_DTYPE = torch.uint8
 
 logger = init_logger(__name__)
 
+
+def _use_separate_kv_head_slots() -> bool:
+    """Use the SM120 layout only for the validated hybrid decode configuration."""
+    config = get_current_vllm_config_or_none()
+    if (
+        not envs.VLLM_FLASHINFER_SEPARATE_KV_HEADS
+        or not current_platform.is_device_capability_family(120)
+        or config is None
+        or config.model_config is None
+        or not config.use_v2_model_runner
+        or config.speculative_config is not None
+        or config.parallel_config.use_ubatching
+        or config.parallel_config.tensor_parallel_size != 1
+        or config.parallel_config.decode_context_parallel_size != 1
+        or config.cache_config.cache_dtype not in ("auto", "bfloat16")
+    ):
+        return False
+    model = config.model_config
+    return (
+        model.is_hybrid
+        and model.dtype == torch.bfloat16
+        and getattr(model.hf_text_config, "model_type", None) == "qwen3_5_text"
+    )
+
+
 trtllm_workspace_buffer = None
 
 
@@ -556,8 +581,21 @@ class FlashInferBackend(AttentionBackend):
 
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
-        """NVFP4 stores K and V as separate per-head slots of packed fp4 data
-        plus fp8 block scales."""
+        """Choose separate head slots for NVFP4 and the eligible BF16 layout."""
+        if (
+            _use_separate_kv_head_slots()
+            and spec.state_content_bytes is None
+            and spec.num_head_slots is None
+            and spec.kv_quant_mode == KVQuantMode.NONE
+            and spec.head_size == spec.head_size_v
+            and spec.dtype == torch.bfloat16
+        ):
+            logger.info_once("Using separate K/V head slots for SM120 hybrid attention")
+            return replace(
+                spec,
+                num_head_slots=2 * spec.num_kv_heads,
+                state_content_bytes=spec.head_size * get_dtype_size(spec.dtype),
+            )
         if spec.state_content_bytes is not None or not spec.kv_quant_mode.is_nvfp4:
             return spec
         hs_k = nvfp4_kv_cache_full_dim(spec.head_size)
@@ -602,6 +640,12 @@ class FlashInferBackend(AttentionBackend):
         if not use_large_pages:
             return [16, 32, 64]
         return [16, 32, 64, 128, 256, 512, 1024]
+
+    @classmethod
+    def get_preferred_block_size(cls, default_block_size: int) -> int:
+        if default_block_size == 16 and _use_separate_kv_head_slots():
+            return 64
+        return super().get_preferred_block_size(default_block_size)
 
     @staticmethod
     def get_name() -> str:
@@ -728,6 +772,8 @@ class FlashInferBackend(AttentionBackend):
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...] | None:
         capability = current_platform.get_device_capability()
+        if _use_separate_kv_head_slots():
+            return (KVCacheLayout.LBHNC,)
         if capability is not None and capability.major == 10:
             # The trtllm-gen kernels consume head-major block interiors; the L/B
             # nesting outside the block is immaterial to them.
@@ -1047,25 +1093,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # so one trtllm-gen decode build serves every step (not DCP-local seq_lens).
         self.supports_draft_decode_metadata_update = (
             self.flashinfer_trtllm_api_decode_kernel
-            == FlashInferDecodeKernel.TRTLLM_GEN
+            in (FlashInferDecodeKernel.TRTLLM_GEN, FlashInferDecodeKernel.XQA)
             and not self.use_dcp
         )
         self.use_fa2_native_decode = _use_fa2_native_decode()
-        self._init_reorder_batch_threshold(
-            1,
-            supports_spec_as_decode=(
-                self.flashinfer_trtllm_api_decode_kernel is not None
-                or self.use_fa2_native_decode
-            ),
-            # trtllm-gen decode receives no cp_rank/global-seq-len information,
-            # so its end-aligned causal mask is wrong for q_len > 1 over the
-            # DCP-interleaved local KV shard (spec token i misses up to
-            # (dcp_world_size - 1) * (q_len - 1 - i) KV entries, including its
-            # own). Keep the threshold at 1 under DCP so spec queries take the
-            # DCP-aware prefill path, until the kernel is CP-aware (compare
-            # flash_attn_varlen_func's cp_world_size/cp_rank/cp_tot_seqused_k).
-            supports_dcp_with_varlen=False,
-        )
 
         # Global hyperparameters shared by all attention layers
         # TODO: discard this for trtllm-gen backend
@@ -1090,6 +1121,19 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         if self.use_trtllm_dcp_prefill:
             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
         self.has_sinks = self.global_hyperparameters.has_sinks
+        self.use_native_spec_decode = (
+            not self.is_kvcache_nvfp4 and not self.use_dcp and not self.has_sinks
+        )
+        self._init_reorder_batch_threshold(
+            1,
+            supports_spec_as_decode=(
+                self.flashinfer_trtllm_api_decode_kernel is not None
+                or self.use_fa2_native_decode
+                or self.use_native_spec_decode
+            ),
+            # DCP needs a context-parallel causal mask for multiple queries.
+            supports_dcp_with_varlen=False,
+        )
         if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
             raise NotImplementedError(
                 "FlashInfer backend currently does not support attention "
@@ -1113,14 +1157,28 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             arch,
         )
         # Preparing persistent buffers
+        max_decode_query = max_decode_query_len(vllm_config)
+        expanded_rows = (
+            max_decode_query
+            if self.use_native_spec_decode
+            and not self.use_fa2_native_decode
+            and self.flashinfer_trtllm_api_decode_kernel is None
+            else 1
+        )
         self.paged_kv_indptr = CpuGpuBuffer(
-            max_num_reqs + 1, dtype=torch.int32, device=self.device, pin_memory=False
+            max_num_reqs * expanded_rows + 1,
+            dtype=torch.int32,
+            device=self.device,
+            pin_memory=False,
         )
         self.paged_kv_indices = torch.zeros(
-            max_num_pages, dtype=torch.int32, device=self.device
+            max_num_pages * expanded_rows, dtype=torch.int32, device=self.device
         )
         self.paged_kv_last_page_len = CpuGpuBuffer(
-            max_num_reqs, dtype=torch.int32, device=self.device, pin_memory=False
+            max_num_reqs * expanded_rows,
+            dtype=torch.int32,
+            device=self.device,
+            pin_memory=False,
         )
 
     @property
@@ -1201,6 +1259,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             if not isinstance(spec, AttentionSpec):
                 # FlashInfer only applies to attention, so we don't consider other types
                 # of KV spec (e.g. Mamba) here. This is mostly for type checking.
+                continue
+            # Native FlashInfer can capture causal speculative verification by
+            # expanding each query to a single-token decode row.
+            if not spec.kv_quant_mode.is_nvfp4 and not (
+                vllm_config.attention_config.use_non_causal
+            ):
                 continue
             if not can_use_trtllm_attention(
                 num_qo_heads=num_qo_heads,
@@ -1550,6 +1614,53 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         self.paged_kv_last_page_len.copy_to_gpu(num_reqs)
         return paged_kv_indices
 
+    def _compute_flashinfer_expanded_decode_kv_metadata(
+        self,
+        seq_lens_cpu: torch.Tensor,
+        query_start_loc_cpu: torch.Tensor,
+        block_table_tensor: torch.Tensor,
+        num_decodes: int,
+        num_decode_tokens: int,
+        page_size: int,
+    ) -> torch.Tensor:
+        """Expand each speculative verification query to a causal decode row."""
+        assert num_decodes > 0 and num_decode_tokens % num_decodes == 0
+        rows_per_req = num_decode_tokens // num_decodes
+        starts = query_start_loc_cpu.numpy()
+        seq_lens = seq_lens_cpu.numpy()
+        indptr = self.paged_kv_indptr.np
+        last_page_len = self.paged_kv_last_page_len.np
+        indptr[0] = 0
+        total_blocks = 0
+        row = 0
+        for req in range(num_decodes):
+            query_len = int(starts[req + 1] - starts[req])
+            for token in range(rows_per_req):
+                seq_len = (
+                    max(int(seq_lens[req]) - query_len + token + 1, 0)
+                    if token < query_len
+                    else 0
+                )
+                total_blocks += cdiv(seq_len, page_size)
+                indptr[row + 1] = total_blocks
+                last_page_len[row] = (seq_len - 1) % page_size + 1 if seq_len else 0
+                row += 1
+
+        assert total_blocks <= self.paged_kv_indices.numel()
+        indptr_gpu = self.paged_kv_indptr.copy_to_gpu(num_decode_tokens + 1)
+        self.paged_kv_last_page_len.copy_to_gpu(num_decode_tokens)
+        indices = self.paged_kv_indices[:total_blocks]
+        if total_blocks:
+            _copy_expanded_page_indices_kernel[(num_decode_tokens,)](
+                indices,
+                block_table_tensor,
+                block_table_tensor.stride(0),
+                indptr_gpu,
+                ROWS_PER_REQ=rows_per_req,
+                BLOCK_SIZE=1024,
+            )
+        return indices
+
     def build(
         self,
         common_prefix_len: int,
@@ -1570,6 +1681,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     ),
                 )
             )
+            if (
+                self.use_native_spec_decode
+                and not self.use_fa2_native_decode
+                and self.flashinfer_trtllm_api_decode_kernel is None
+                and num_decodes > 0
+                and num_prefills > 0
+                and num_decode_tokens != num_decodes
+            ):
+                # Expanded decode rows cannot share request-level prefill metadata.
+                num_decodes, num_prefills = 0, num_reqs
+                num_decode_tokens, num_prefill_tokens = 0, num_actual_tokens
         else:
             num_decodes = 0
             num_prefills = num_reqs
@@ -1946,6 +2068,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # fa2 plans uniform spec decodes per request.
                     num_input_tokens = num_decodes
                     q_len_per_req = num_decode_tokens // num_decodes
+                elif self.use_native_spec_decode and self.reorder_batch_threshold > 1:
+                    paged_kv_indices = (
+                        self._compute_flashinfer_expanded_decode_kv_metadata(
+                            seq_lens_cpu,
+                            qo_indptr_cpu,
+                            block_table_tensor,
+                            num_decodes,
+                            num_decode_tokens,
+                            page_size,
+                        )
+                    )
 
                 decode_wrapper = self._get_decode_wrapper(
                     num_input_tokens, use_cudagraph, q_len_per_req
@@ -2002,8 +2135,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                 attn_metadata.decode = FIDecode(wrapper=decode_wrapper)
         return attn_metadata
 
-    def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
-        pass
+    def update_draft_decode_metadata(self, metadata: FlashInferMetadata) -> None:
+        if self.use_xqa:
+            assert self.supports_draft_decode_metadata_update
+            assert isinstance(metadata.decode, FlashInferTrtllmAPIDecode)
+            assert metadata.decode.kernel == FlashInferDecodeKernel.XQA
+            assert metadata.decode.q_len_per_req == 1
+            assert metadata.decode.q_cu_seq_lens is None
+            assert metadata.decode.mask is None
 
 
 class FlashInferImpl(AttentionImpl):
@@ -2073,6 +2212,13 @@ class FlashInferImpl(AttentionImpl):
             num_heads, num_kv_heads, is_prefill=False
         )
         vllm_config = get_current_vllm_config_or_none()
+        self._small_batch_attention = None
+        self._use_small_batch_attention = (
+            envs.VLLM_SMALL_BATCH_ATTN
+            and not envs.VLLM_BATCH_INVARIANT
+            and vllm_config is not None
+            and not vllm_config.parallel_config.use_ubatching
+        )
         # Query pre-quantization needs a single dtype for the whole query tensor.
         # SM90 XQA needs BF16/FP16-Q for decode and FP8 for prefill,
         # so only enable this for SM100 trtllm-gen where both use FP8-Q.
@@ -2344,6 +2490,15 @@ class FlashInferImpl(AttentionImpl):
             )
             nvfp4_kv_data, nvfp4_kv_block_scales, _ = _nvfp4_kv_views(
                 kv_cache, self.num_kv_heads
+            )
+        elif kv_cache.shape[1] == 2 * self.num_kv_heads and kv_cache.shape[-1] == hs:
+            head_axis = (
+                2 if get_flashinfer_layout_string(kv_cache_layout) == "NHD" else 1
+            )
+            k_cache, v_cache = kv_cache_permute.split(self.num_kv_heads, dim=head_axis)
+            kv_cache_tuple = (
+                canonicalize_singleton_dim_strides(k_cache),
+                canonicalize_singleton_dim_strides(v_cache),
             )
         else:
             kv_cache_tuple = kv_cache_permute.split(hs, dim=-1)
@@ -2694,6 +2849,52 @@ class FlashInferImpl(AttentionImpl):
                     )
                     q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
 
+                    if (
+                        self._use_small_batch_attention
+                        and current_platform.is_device_capability_family(120)
+                        and not use_dcp
+                        and attn_metadata.num_decodes == 1
+                        and attn_metadata.num_prefills == 0
+                        and attn_metadata.causal
+                        and q_len_per_req in (1, 5)
+                        and num_decode_tokens == q_len_per_req
+                        and attn_metadata.decode.q_cu_seq_lens is None
+                        and self.num_heads == 16
+                        and self.num_kv_heads == 4
+                        and self.head_size == 256
+                        and self.window_left == -1
+                        and not self.logits_soft_cap
+                        and self.sinks is None
+                        and self.alibi_slopes is None
+                        and decode_query.dtype == torch.bfloat16
+                        and kv_cache_tuple[0].dtype == torch.bfloat16
+                        and output.dtype == torch.bfloat16
+                        and output_scale is None
+                        and output_block_scale is None
+                        and self.bmm2_scale == 1.0
+                    ):
+                        if self._small_batch_attention is None:
+                            from vllm.v1.attention.ops import (
+                                triton_small_batch_attention,
+                            )
+
+                            self._small_batch_attention = (
+                                triton_small_batch_attention.SmallBatchAttention()
+                            )
+                            logger.info_once(
+                                "Using SM120 single-request split-KV attention"
+                            )
+                        self._small_batch_attention(
+                            decode_query,
+                            kv_cache_tuple,
+                            output_padded[:decode_query_tokens],
+                            block_tables_decode,
+                            seq_lens_decode,
+                            bmm1_scale,
+                            get_flashinfer_layout_string(kv_cache_layout),
+                        )
+                        return output_padded
+
                     flashinfer_xqa_batch_decode_with_kv_cache(
                         query=decode_query,
                         kv_cache=(
@@ -2832,7 +3033,10 @@ class FlashInferImpl(AttentionImpl):
                     kv_layout=kv_layout,
                 )
                 return
-            if self.is_kvcache_nvfp4:
+            if self.is_kvcache_nvfp4 or (
+                kv_cache.shape[1] == 2 * self.num_kv_heads
+                and kv_cache.shape[-1] == self.head_size
+            ):
                 # (B, 2*H, N, full_dim) -> ((B, N, H, full_dim),
                 #                            (B, N, H, full_dim));
                 # K heads first, then V heads.
@@ -2954,6 +3158,30 @@ def fast_plan_decode(
         disable_split_kv=disable_split_kv,
         q_len_per_req=q_len_per_req,
     )
+
+
+@triton.jit
+def _copy_expanded_page_indices_kernel(
+    page_indices,
+    block_table,
+    block_table_stride,
+    cu_num_blocks,
+    ROWS_PER_REQ: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    row_idx = tl.program_id(0)
+    row_ptr = block_table + (row_idx // ROWS_PER_REQ) * block_table_stride
+    start_idx = tl.load(cu_num_blocks + row_idx)
+    end_idx = tl.load(cu_num_blocks + row_idx + 1)
+    num_blocks = end_idx - start_idx
+    offset = tl.arange(0, BLOCK_SIZE)
+    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+        block_ids = tl.load(row_ptr + i + offset, mask=i + offset < num_blocks)
+        tl.store(
+            page_indices + start_idx + i + offset,
+            block_ids,
+            mask=i + offset < num_blocks,
+        )
 
 
 @triton.jit

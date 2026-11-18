@@ -69,6 +69,40 @@ def _worker_fused_ar_norm(
     cleanup_dist_env_and_memory()
 
 
+@ensure_current_vllm_config()
+def _worker_compiled_ar_norm(local_rank, world_size, port):
+    device = torch.device(f"cuda:{local_rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(
+        world_size, 1, local_rank, port, local_rank=local_rank
+    )
+    torch.manual_seed(42)
+    norm = GemmaRMSNorm(2048, eps=1e-6).cuda().to(torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.normal_(mean=0.0, std=0.1)
+    residual = torch.randn(4, 2048, dtype=torch.bfloat16, device=device)
+    torch.manual_seed(100 + local_rank)
+    partial = torch.randn_like(residual)
+    reduced = tensor_model_parallel_all_reduce(partial.clone())
+    expected, expected_residual = norm(reduced, residual.clone())
+
+    def apply(hidden, old_residual):
+        return fused_allreduce_gemma_rms_norm(hidden, old_residual, norm)
+
+    compiled = torch.compile(apply, backend="eager", fullgraph=True)
+    actual, actual_residual = compiled(partial.clone(), residual.clone())
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(actual_residual, expected_residual, atol=2e-2, rtol=2e-2)
+    cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_compiled_fused_allreduce_gemma_rms_norm():
+    if current_platform.device_count() < 2:
+        pytest.skip("Need two GPUs")
+    spawn(_worker_compiled_ar_norm, args=(2, str(get_open_port())), nprocs=2, join=True)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda(),
     reason="CUDA required",

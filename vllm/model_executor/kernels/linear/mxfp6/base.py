@@ -21,11 +21,18 @@ class MxFp6LinearLayerConfig:
             kMxfp6E2M3Static or kMxfp6E3M2Static.
         activation_quant_key: Identifies the activation quantization format,
             or `None` when activations must not be quantized.
+        weight_shape: Logical output and input feature counts, if known.
+        params_dtype: Model parameter and activation dtype, if known.
+        native_sm120_allowed: Whether the checkpoint format was validated for
+            the optional SM120 backend.
 
     """
 
     weight_quant_key: QuantKey
     activation_quant_key: QuantKey | None = None
+    weight_shape: tuple[int, int] | None = None
+    params_dtype: torch.dtype | None = None
+    native_sm120_allowed: bool = False
 
 
 class MxFp6LinearKernel(ABC):

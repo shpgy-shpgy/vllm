@@ -150,6 +150,8 @@ GDN_BUILD_TEST_CASES = {
 def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
+    mamba_cache_mode: str = "none",
+    use_replayssm: bool = False,
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
@@ -159,6 +161,8 @@ def _create_gdn_builder(
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
+    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
+    vllm_config.cache_config.use_replayssm = use_replayssm
     if num_speculative_tokens > 0:
         vllm_config.speculative_config = SpeculativeConfig(
             method="ngram",
@@ -196,6 +200,76 @@ def _build(
             batch_spec.batch_size, dtype=torch.int32, device=DEVICE
         )
     return builder.build(common_prefix_len=0, common_attn_metadata=common, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,expected_starts",
+    [
+        ([9, 15], [9, 7], [0, 9, 16]),
+        ([10, 20, 9, 15], [1, 1, 9, 7], [0, 9, 16]),
+    ],
+)
+def test_flashinfer_prefill_offsets_are_converted_once(
+    seq_lens, query_lens, expected_starts
+):
+    builder = _create_gdn_builder()
+    builder.gdn_prefill_backend = "flashinfer"
+    metadata = _build(builder, BatchSpec(seq_lens=seq_lens, query_lens=query_lens))
+    offsets = metadata.prefill_query_start_loc
+    assert offsets is not None
+    assert offsets.dtype == torch.int64
+    assert offsets.tolist() == expected_starts
+    assert metadata.chunk_indices is None
+    assert metadata.chunk_offsets is None
+
+
+@pytest.mark.parametrize(
+    "cache_mode,replayssm,supported",
+    [("none", False, True), ("align", False, False), ("none", True, False)],
+)
+def test_draft_decode_reuses_live_state_indices(cache_mode, replayssm, supported):
+    builder = _create_gdn_builder(mamba_cache_mode=cache_mode, use_replayssm=replayssm)
+    assert builder.supports_draft_decode_metadata_update is supported
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 40], query_lens=[1, 1]), BLOCK_SIZE, DEVICE
+    )
+    metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    if supported:
+        common.block_table_tensor[:, 0].add_(1)
+        builder.update_draft_decode_metadata(metadata)
+        torch.testing.assert_close(
+            metadata.non_spec_state_indices_tensor, common.block_table_tensor[:, 0]
+        )
+    else:
+        with pytest.raises(NotImplementedError):
+            builder.update_draft_decode_metadata(metadata)
+
+
+def test_full_graph_aligned_indices_can_use_persistent_buffers():
+    batch = BatchSpec(seq_lens=[17, 48, 65], query_lens=[1, 1, 1])
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
+    src, dst = (_create_gdn_builder(full_cuda_graph=True) for _ in range(2))
+    for builder in (src, dst):
+        builder.vllm_config.cache_config.mamba_cache_mode = "align"
+
+    expected = mamba_get_block_table_tensor(
+        common.block_table_tensor, common.seq_lens, src.kv_cache_spec, "align"
+    )[:, 0]
+    for builder in (src, dst):
+        builder.non_spec_state_indices_tensor[: batch.batch_size].copy_(expected)
+        builder.mamba_aligned_state_indices = builder.non_spec_state_indices_tensor[
+            : batch.batch_size, None
+        ]
+
+    first = src.build(common_prefix_len=0, common_attn_metadata=common)
+    second = dst.update_block_table(
+        first, common.block_table_tensor, common.slot_mapping
+    )
+    for builder, metadata in ((src, first), (dst, second)):
+        actual = metadata.non_spec_state_indices_tensor
+        assert actual is not None
+        assert actual.data_ptr() == builder.non_spec_state_indices_tensor.data_ptr()
+        torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize(

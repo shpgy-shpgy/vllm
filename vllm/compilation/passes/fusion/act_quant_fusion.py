@@ -8,8 +8,14 @@ import torch
 from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._ops import OpOverload
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quantize,
+    silu_and_mul_mxfp8_quant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic64Sym,
@@ -40,7 +46,9 @@ if silu_and_mul_nvfp4_quant_supported:
     FUSED_OPS[kNvfp4Dynamic] = torch.ops._C.silu_and_mul_nvfp4_quant.default  # noqa: E501
 
 if current_platform.is_cuda_alike():
-    FUSED_OPS[kFp8Dynamic128Sym] = torch.ops._C.silu_and_mul_per_block_quant.default
+    from vllm.mach.fp8.activation import get_fused_op
+
+    FUSED_OPS[kFp8Dynamic128Sym] = get_fused_op()
     FUSED_OPS[kFp8Dynamic64Sym] = torch.ops._C.silu_and_mul_per_block_quant.default
 
 
@@ -274,6 +282,53 @@ class SiluMulBlockQuantPattern(ActivationQuantPattern):
         return _replacement
 
 
+class SiluMulMXFP8QuantPattern(VllmPatternReplacement):
+    """Fuse SiLU-and-mul with swizzled MXFP8 activation quantization."""
+
+    def __init__(self) -> None:
+        self.silu_and_mul_matcher = MatcherSiluAndMul()
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        return self.silu_and_mul_matcher.inputs()
+
+    @property
+    def pattern(self):
+        def _pattern(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            output = self.silu_and_mul_matcher(input)
+            return mxfp8_e4m3_quantize(output, is_sf_swizzled_layout=True)
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return silu_and_mul_mxfp8_quant(input)
+
+        return _replacement
+
+
+class SiluMulSM120PackedQuantPattern(VllmPatternReplacement):
+    """Fuse native SiLU and W6A8 activation quantization."""
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        return [self.empty_bf16(5, 256)]
+
+    @property
+    def pattern(self):
+        def _pattern(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            output = SiluAndMul.forward_native(input)
+            return torch.ops.vllm.mxfp6_sm120_quantize_mxfp8_packed(output)
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(input: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.ops.vllm.mxfp6_sm120_silu_quant(input)
+
+        return _replacement
+
+
 class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
     """This pass fuses a pre-defined set of custom ops into fused ops.
     It uses the torch pattern matcher to find the patterns and replace them.
@@ -290,6 +345,20 @@ class ActivationQuantFusionPass(VllmFusionPatternMatcherPass):
 
         if silu_and_mul_nvfp4_quant_supported:
             self.register(SiluMulNvfp4QuantPattern())
+
+        if current_platform.is_device_capability(120):
+            self.register(SiluMulMXFP8QuantPattern())
+
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and envs.VLLM_MXFP8_FUSED_SILU
+            and not SiluAndMul.enabled()
+        ):
+            # Register the optional native ops before tracing the pattern.
+            import vllm.model_executor.kernels.linear.mxfp6.sm120  # noqa: F401
+
+            self.register(SiluMulSM120PackedQuantPattern())
 
         if current_platform.is_cuda():
             for (

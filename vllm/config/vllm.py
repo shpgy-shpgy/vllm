@@ -1763,6 +1763,10 @@ class VllmConfig:
                 "precision for chunked prefill triton kernels."
             )
 
+        from vllm.mach.mxfp6.dense_defaults import configure_dense_defaults
+
+        configure_dense_defaults(self)
+
         if self.model_config is not None and self.model_config.enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
@@ -2094,6 +2098,10 @@ class VllmConfig:
             self._validate_v2_model_runner()
         else:
             self._validate_v1_model_runner()
+
+        from vllm.mach.mxfp6.qwen35_08b import configure as configure_qwen35_08b
+
+        configure_qwen35_08b(self)
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()

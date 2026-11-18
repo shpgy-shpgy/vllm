@@ -102,6 +102,53 @@ def test_fused_sigmoid_gating_delta_rule_update_non_spec(
     )
 
 
+@pytest.mark.parametrize("rows", [1, 7, 64])
+@pytest.mark.parametrize("row_pitch", [6144, 8192])
+def test_strided_decode_reuses_output_and_preserves_state(rows, row_pitch):
+    """Strided views must match packed inputs over repeated state updates."""
+    torch.manual_seed(43)
+    dtype = torch.bfloat16
+    pages, state_pitch = rows + 3, 286720
+    storage = torch.randn(pages * state_pitch, device=DEVICE, dtype=dtype) * 0.1
+    actual_storage = storage.clone()
+    state = storage.as_strided((pages, 16, 128, 128), (state_pitch, 16384, 128, 1))
+    actual_state = actual_storage.as_strided(state.shape, state.stride())
+    packed = torch.randn(rows, row_pitch, device=DEVICE, dtype=dtype)[:, :6144]
+    gates = torch.randn(rows, 32, device=DEVICE, dtype=dtype)
+    a, b = gates[:, :16], gates[:, 16:]
+    a_log = torch.randn(16, device=DEVICE) - 2
+    bias = torch.randn(16, device=DEVICE, dtype=dtype)
+    ids = torch.randperm(pages - 1, device=DEVICE)[:rows].int() + 1
+    cu = torch.arange(rows + 1, device=DEVICE, dtype=torch.int32)
+    output = torch.empty(1, rows, 16, 128, device=DEVICE, dtype=dtype)
+    for _ in range(8):
+        packed.normal_()
+        gates.normal_()
+        ids.copy_(ids.roll(1))
+        q, k, v = [x.view(1, rows, 16, 128) for x in packed.split(2048, dim=-1)]
+        kwargs = dict(
+            A_log=a_log,
+            a=a,
+            b=b,
+            dt_bias=bias,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens=cu,
+            ssm_state_indices=ids,
+            use_qk_l2norm_in_kernel=True,
+        )
+        reference, _ = fused_sigmoid_gating_delta_rule_update(
+            **kwargs, initial_state=state
+        )
+        actual, _ = fused_sigmoid_gating_delta_rule_update(
+            **kwargs, initial_state=actual_state, output=output
+        )
+        assert actual.data_ptr() == output.data_ptr()
+        assert torch.equal(actual, reference)
+        assert torch.equal(actual_storage, storage)
+
+
 @pytest.mark.parametrize("tp_size", [1])
 @pytest.mark.parametrize("num_reqs", [1, 2, 4])
 @pytest.mark.parametrize("num_k_heads", [16])

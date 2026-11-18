@@ -83,6 +83,33 @@ def test_non_contiguous_block_table(nspec):
     want = _reference(bt, sl, 64, nspec)
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
+    if nspec == 0:
+        from vllm.triton_utils import triton
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+            _gather_three_gdn_state_indices,
+        )
+
+        tables = (bt, bt + 5000, bt + 10000)
+        outputs = tuple(
+            torch.empty(8, dtype=torch.int32, device="cuda") for _ in range(3)
+        )
+        _gather_three_gdn_state_indices[(triton.cdiv(8, 32),)](
+            *tables,
+            sl,
+            *outputs,
+            *(table.stride(0) for table in tables),
+            *(table.stride(1) for table in tables),
+            sl.stride(0),
+            8,
+            CACHE_BLOCK_SIZE=64,
+            BLOCK_ROWS=32,
+            num_warps=1,
+        )
+        for table, output in zip(tables, outputs):
+            torch.testing.assert_close(
+                output, _reference(table, sl, 64, 0)[:, 0], atol=0, rtol=0
+            )
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_zero_seq_len_clamps_to_first_row():

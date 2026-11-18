@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for v1 attention backends without GPUModelRunner dependency."""
 
+import importlib.util
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -68,6 +69,51 @@ def _actual_backend(backend: AttentionBackendEnum | str) -> AttentionBackendEnum
 
 
 DEVICE_TYPE = current_platform.device_type
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or importlib.util.find_spec("flashinfer") is None,
+    reason="FlashInfer with CUDA is required",
+)
+def test_flashinfer_expanded_spec_decode_metadata():
+    """Every verification token sees only its causal prefix across KV pages."""
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadataBuilder
+    from vllm.v1.utils import CpuGpuBuffer
+
+    device = torch.device("cuda:0")
+    builder = object.__new__(FlashInferMetadataBuilder)
+    builder.paged_kv_indptr = CpuGpuBuffer(
+        9, dtype=torch.int32, device=device, pin_memory=False
+    )
+    builder.paged_kv_last_page_len = CpuGpuBuffer(
+        8, dtype=torch.int32, device=device, pin_memory=False
+    )
+    builder.paged_kv_indices = torch.empty(20, dtype=torch.int32, device=device)
+    indices = builder._compute_flashinfer_expanded_decode_kv_metadata(
+        torch.tensor([15, 34], dtype=torch.int32),
+        torch.tensor([0, 4, 8], dtype=torch.int32),
+        torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.int32, device=device),
+        2,
+        8,
+        16,
+    )
+    assert builder.paged_kv_indptr.cpu.tolist() == [0, 1, 2, 3, 4, 6, 8, 11, 14]
+    assert builder.paged_kv_last_page_len.cpu.tolist() == [12, 13, 14, 15, 15, 16, 1, 2]
+    assert indices.tolist() == [10, 10, 10, 10, 20, 21, 20, 21, 20, 21, 22, 20, 21, 22]
+
+    # A padded graph request owns four empty decode rows.
+    indices = builder._compute_flashinfer_expanded_decode_kv_metadata(
+        torch.tensor([15, 0], dtype=torch.int32),
+        torch.tensor([0, 4, 4], dtype=torch.int32),
+        torch.tensor([[10, 11, 12], [0, 0, 0]], dtype=torch.int32, device=device),
+        2,
+        8,
+        16,
+    )
+    assert builder.paged_kv_indptr.cpu.tolist() == [0, 1, 2, 3, 4, 4, 4, 4, 4]
+    assert builder.paged_kv_last_page_len.cpu.tolist() == [12, 13, 14, 15, 0, 0, 0, 0]
+    assert indices.tolist() == [10, 10, 10, 10]
+
 
 # Use the platform's preferred FP8 type so the stored cache matches what the
 # backends reinterpret at runtime. On ROCm gfx94x this is e4m3fnuz, not e4m3fn;
@@ -447,6 +493,7 @@ def _test_backend_correctness(
     max_num_batched_tokens: int | None = None,
     layer_k_scale: float = 1.0,
     layer_v_scale: float = 1.0,
+    force_native_flashinfer: bool = False,
 ):
     """Test that all backends produce similar outputs to a reference implementation
     using FlexAttention or an explicit attention-sink reference.
@@ -495,6 +542,8 @@ def _test_backend_correctness(
         num_gpu_blocks=8192,
         hf_config_override=hf_config_override,
     )
+    if force_native_flashinfer:
+        vllm_config.attention_config.use_trtllm_attention = False
     if max_num_seqs is not None:
         vllm_config.scheduler_config.max_num_seqs = max_num_seqs
     if max_num_batched_tokens is not None:
@@ -750,6 +799,36 @@ def _test_backend_correctness(
             atol=atol,
             msg=partial(error_msg, backend_name=backend_name),
         )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
+    reason="FlashInfer with CUDA is required",
+)
+@pytest.mark.parametrize(
+    "batch_spec,use_cuda_graph",
+    [
+        (BatchSpec(seq_lens=[15, 34], query_lens=[4, 4]), False),
+        (BatchSpec(seq_lens=[15, 34], query_lens=[4, 4]), True),
+        (BatchSpec(seq_lens=[15, 34, 40], query_lens=[4, 4, 8]), False),
+    ],
+)
+def test_flashinfer_native_spec_decode_correctness(
+    default_vllm_config, batch_spec, use_cuda_graph
+):
+    def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
+        return q_idx + context_len >= kv_idx
+
+    _test_backend_correctness(
+        batch_spec,
+        "Qwen/Qwen3-0.6B",
+        [AttentionBackendEnum.FLASHINFER],
+        causal_mask_mod,
+        num_speculative_tokens=3,
+        use_cuda_graph=use_cuda_graph,
+        force_native_flashinfer=True,
+    )
 
 
 @pytest.mark.parametrize("layout", ["BLHNC", "BHLNC"])
@@ -1606,6 +1685,41 @@ def test_flashinfer_native_prefill_with_sinks(default_vllm_config):
     )
 
 
+def test_flashinfer_cache_writer_supports_separate_kv_heads(default_vllm_config):
+    from vllm.v1.attention.backends.flashinfer import FlashInferImpl
+
+    device = torch.device(f"{DEVICE_TYPE}:0")
+    heads, head_size, block_size = 2, 64, 16
+    impl = FlashInferImpl(
+        num_heads=4,
+        num_kv_heads=heads,
+        head_size=head_size,
+        scale=head_size**-0.5,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="auto",
+    )
+    layer = torch.nn.Module()
+    layer.register_buffer("_k_scale", torch.ones((), device=device))
+    layer.register_buffer("_v_scale", torch.ones((), device=device))
+    key = torch.randn(5, heads, head_size, device=device, dtype=torch.bfloat16)
+    value = torch.randn_like(key)
+    slots = torch.tensor([0, 3, 15, 16, 30], device=device, dtype=torch.int64)
+    packed = torch.zeros(
+        2, heads, block_size, 2 * head_size, device=device, dtype=key.dtype
+    )
+    separate = torch.zeros(
+        2, 2 * heads, block_size, head_size, device=device, dtype=key.dtype
+    )
+
+    impl.do_kv_cache_update(layer, key, value, packed, slots)
+    impl.do_kv_cache_update(layer, key, value, separate, slots)
+    packed_k, packed_v = packed.split(head_size, dim=-1)
+    separate_k, separate_v = separate.split(heads, dim=1)
+    torch.testing.assert_close(separate_k, packed_k, rtol=0, atol=0)
+    torch.testing.assert_close(separate_v, packed_v, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
     reason="FlashInfer is not available.",
@@ -1705,6 +1819,12 @@ def test_flashinfer_xqa_decode_correctness(default_vllm_config):
         flashinfer_backend.FlashInferTrtllmAPIDecode,
     )
     assert attn_metadata.decode.kernel == flashinfer_backend.FlashInferDecodeKernel.XQA
+    assert builder.supports_draft_decode_metadata_update
+    builder.update_draft_decode_metadata(attn_metadata)
+    common_attn_metadata.seq_lens.add_(1)
+    torch.testing.assert_close(
+        attn_metadata.decode.seq_lens, common_attn_metadata.seq_lens
+    )
 
     _test_backend_correctness(
         batch_spec,

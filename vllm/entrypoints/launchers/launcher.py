@@ -292,6 +292,16 @@ async def serve_http(
 
     try:
         await server_task
+        if (
+            envs.VLLM_XID_MONITOR == "fail"
+            and not envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+            and not shutdown_event.is_set()
+            and engine_client is not None
+            and not engine_client.should_keep_api_server_alive
+            and engine_client.errored
+            and not engine_client.is_running
+        ):
+            raise RuntimeError("Engine stopped unexpectedly; see previous error logs")
         return dummy_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]

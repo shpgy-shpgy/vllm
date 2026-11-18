@@ -18,6 +18,15 @@ from vllm.envs import (
 from vllm.exceptions import VLLMValidationError
 
 
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_flashinfer_sampler_default_and_override(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("VLLM_USE_FLASHINFER_SAMPLER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", value)
+    assert environment_variables["VLLM_USE_FLASHINFER_SAMPLER"]() is expected
+
+
 def test_object_storage_shm_default_name():
     """The generated name must fit macOS's shared-memory name limit."""
     assert len(envs._generate_shm_name()) <= 30
@@ -308,6 +317,48 @@ def test_gdn_decode_kernel_env(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("VLLM_GDN_DECODE_KERNEL", value)
         with pytest.raises(ValueError, match="VLLM_GDN_DECODE_KERNEL"):
             env_func()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["VLLM_GDN_PREFILL_COALESCE", "VLLM_MXFP8_FUSED_PADDING", "VLLM_SMALL_BATCH_ATTN"],
+)
+def test_runtime_optimization_switches(name, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+    assert name not in envs.compile_factors()
+
+
+def test_mxfp8_silu_fusion_is_a_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_MXFP8_FUSED_SILU", raising=False)
+    assert environment_variables["VLLM_MXFP8_FUSED_SILU"]() is True
+    monkeypatch.setenv("VLLM_MXFP8_FUSED_SILU", "0")
+    assert envs.compile_factors()["VLLM_MXFP8_FUSED_SILU"] is False
+
+
+def test_separate_kv_layout_is_a_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_FLASHINFER_SEPARATE_KV_HEADS", raising=False)
+    assert environment_variables["VLLM_FLASHINFER_SEPARATE_KV_HEADS"]() is True
+    monkeypatch.setenv("VLLM_FLASHINFER_SEPARATE_KV_HEADS", "0")
+    assert envs.compile_factors()["VLLM_FLASHINFER_SEPARATE_KV_HEADS"] is False
+
+
+@pytest.mark.parametrize(
+    "name,default",
+    [
+        ("VLLM_MXFP6_SM120_BA_GEMV", False),
+        ("VLLM_MXFP8_SM120_PREQUANT_GEMM", True),
+    ],
+)
+def test_sm120_optional_kernels_are_compile_factors(name, default, monkeypatch):
+    monkeypatch.delenv(name, raising=False)
+    assert envs.compile_factors()[name] is default
+    monkeypatch.setenv(name, "1")
+    assert envs.compile_factors()[name] is True
+    monkeypatch.setenv(name, "0")
+    assert envs.compile_factors()[name] is False
 
 
 class TestEnvListWithChoices:
@@ -625,3 +676,31 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(VLLMValidationError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+
+def test_mach_mxfp8_worker_defaults_clear_cached_values(monkeypatch):
+    import functools
+
+    names = (
+        "VLLM_MACH_MXFP8_2B_NATIVE",
+        "VLLM_MACH_MXFP8_4B_NATIVE_POLICY",
+        "VLLM_MXFP6_SM120_PROJECTION_PARALLEL",
+    )
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    original_getattr = getattr(envs.__getattr__, "__wrapped__", envs.__getattr__)
+    monkeypatch.setattr(envs, "__getattr__", functools.cache(original_getattr))
+    try:
+        envs.set_mach_mxfp8_defaults({})
+        assert not envs.VLLM_MACH_MXFP8_2B_NATIVE
+        assert envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY == ""
+        assert not envs.VLLM_MXFP6_SM120_PROJECTION_PARALLEL
+        envs.set_mach_mxfp8_defaults(dict.fromkeys(names, True) | {names[1]: "all"})
+        assert envs.VLLM_MACH_MXFP8_2B_NATIVE
+        assert envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY == "all"
+        assert envs.VLLM_MXFP6_SM120_PROJECTION_PARALLEL
+        monkeypatch.setenv(names[1], "0")
+        envs.set_mach_mxfp8_defaults({names[1]: "all"})
+        assert envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY == ""
+    finally:
+        envs.set_mach_mxfp8_defaults({})

@@ -130,6 +130,11 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         self.use_full_cuda_graph = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
         )
+        self.supports_draft_decode_metadata_update = (
+            vllm_config.cache_config.mamba_cache_mode == "none"
+            and not vllm_config.cache_config.use_replayssm
+            and not vllm_config.cache_config.use_kda_recoverssm
+        )
 
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         max_capture_size = self.compilation_config.max_cudagraph_capture_size
@@ -159,6 +164,16 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
         self.has_initial_states_d = torch.empty(
             (self.decode_cudagraph_max_bs,), dtype=torch.bool, device=device
         )
+
+    def update_draft_decode_metadata(
+        self, metadata: PleShortConvAttentionMetadata
+    ) -> None:
+        """Reuse stable state indices for ordinary one-token draft steps."""
+        if not self.supports_draft_decode_metadata_update:
+            raise NotImplementedError(
+                "PLE draft metadata requires Mamba cache mode none"
+            )
+        assert metadata.num_prefills == 0 and metadata.num_spec_decodes == 0
 
     def _build_non_spec_metadata(
         self,

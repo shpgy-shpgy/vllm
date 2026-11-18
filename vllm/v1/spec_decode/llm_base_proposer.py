@@ -175,9 +175,7 @@ class SpecDecodeBaseProposer:
         self.compilation_config = self.vllm_config.compilation_config
 
         # Cudagraph dispatcher for PIECEWISE-only dispatching in eagle.
-        # Keys are initialized later via initialize_cudagraph_keys() called from
-        # gpu_model_runner._check_and_update_cudagraph_mode after
-        # adjust_cudagraph_sizes_for_spec_decode is called.
+        # Keys are initialized after the runner resolves the cudagraph mode.
         self.cudagraph_dispatcher = CudagraphDispatcher(self.vllm_config)
 
         # persistent buffers for cuda graph
@@ -421,7 +419,7 @@ class SpecDecodeBaseProposer:
         """Initialize cudagraph dispatcher keys for the drafter.
 
         Only supports PIECEWISE cudagraphs (via mixed_mode).
-        This should be called after adjust_cudagraph_sizes_for_spec_decode.
+        This should be called after resolving the target's cudagraph mode.
         """
         if (
             not self.speculative_config.enforce_eager

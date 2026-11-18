@@ -413,6 +413,16 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def capture_token_counts(self) -> list[int]:
+        """Token counts planned for capture, including rounded decode shapes."""
+        return sorted(
+            {
+                desc.num_tokens
+                for descs in self._capture_descs.values()
+                for desc in descs
+            }
+        )
+
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
@@ -425,6 +435,7 @@ class CudaGraphManager:
         self,
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        capture_stream_warmup: Callable[[], None] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -435,9 +446,13 @@ class CudaGraphManager:
                 because attention backends may mutate or lazily initialize
                 metadata during warmup.
             progress_bar_desc: Description shown on the capture progress bar.
+            capture_stream_warmup: Optional workspace preparation on the capture
+                stream before any graph is captured.
 
         """
         with graph_capture(device=self.device), ExitStack() as stack:
+            if capture_stream_warmup is not None:
+                capture_stream_warmup()
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
@@ -785,7 +800,23 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        def warmup_capture_stream() -> None:
+            import vllm.envs as envs
+            from vllm.model_executor.kernels.linear.mxfp6.sm120 import (
+                warmup_sm120_stream,
+            )
+
+            warmup_sm120_stream(model, self.capture_token_counts())
+            if envs.VLLM_MXFP8_SM120_PREQUANT_GEMM or getattr(
+                self.vllm_config.model_config, "mach_qwen35_08b", False
+            ):
+                from vllm.model_executor.kernels.linear.mxfp8.sm120_workspace import (
+                    warmup_stream,
+                )
+
+                warmup_stream(model, self.capture_token_counts())
+
+        super().capture(create_forward_fn, progress_bar_desc, warmup_capture_stream)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

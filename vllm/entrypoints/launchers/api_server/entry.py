@@ -223,7 +223,12 @@ def main():
     configure_logging_from_args(args)
     validate_parsed_serve_args(args)
 
-    uvloop.run(run_server(args))
+    if args.api_server_count is not None and args.api_server_count > 1:
+        from vllm.entrypoints.cli.serve import ServeSubcommand
+
+        ServeSubcommand.cmd(args)
+    else:
+        uvloop.run(run_server(args))
 
 
 if __name__ == "__main__":

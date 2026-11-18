@@ -5,6 +5,19 @@ This is useful for billing, SLA monitoring, and latency analysis at the
 individual request level, as a complement to the server-aggregated Prometheus
 metrics exposed at `/metrics`.
 
+## Request logs
+
+Request logging is enabled by default. On completion or cancellation, the
+server logs `ISL` and `OSL` token counts, `TTFT`, `E2E`, `QUEUE_TIME`, and
+the request ID. Times are in milliseconds: TTFT runs from arrival to receipt
+of the first token, E2E runs from the first scheduling to the last token, and
+QUEUE_TIME covers the first queue-to-scheduling interval. These are engine
+measurements, not the full HTTP response latency. Values are unavailable when
+statistics are disabled or the request does not reach the relevant stage.
+Use `--no-enable-log-requests` to disable request logging. Common credential
+headers such as `Authorization` and `X-API-Key` are excluded from the metrics
+log. Returning the metrics in an API response is configured separately below.
+
 ## Enabling
 
 Start the server with `--enable-per-request-metrics`:

@@ -988,7 +988,16 @@ class MambaSpecDecodeGPUContext:
         block_tables: list[torch.Tensor],
         aligned_index_block_tables: list[torch.Tensor],
     ) -> None:
-        idx = 0
+        metadata_values: dict[str, list[int]] = {
+            "state_base_addrs": [],
+            "state_block_strides": [],
+            "state_elem_sizes": [],
+            "state_inner_sizes": [],
+            "state_conv_widths": [],
+            "state_group_indices": [],
+            "state_dim_row_count": [],
+            "state_dim_row_stride": [],
+        }
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             layer_names = kv_cache_group.layer_names
@@ -1004,23 +1013,14 @@ class MambaSpecDecodeGPUContext:
                     )
                 for state_type_idx, copy_func in enumerate(state_copy_funcs):
                     state = kv_caches[state_type_idx]
-                    # Base address
-                    self.state_base_addrs[idx] = _reinterpret_u64_as_i64(
-                        state.data_ptr()
+                    elem_size = state.element_size()
+                    block_stride_elems = (
+                        state.stride(0) if state.dim() > 1 else state.numel()
                     )
-
-                    # Block stride (bytes between consecutive blocks)
-                    # state shape: [num_blocks, ...], stride(0) = elements per block
-                    if state.dim() > 1:
-                        block_stride_elems = state.stride(0)
-                    else:
-                        block_stride_elems = state.numel()
-                    self.state_block_strides[idx] = (
-                        block_stride_elems * state.element_size()
-                    )
-
-                    # Element size
-                    self.state_elem_sizes[idx] = state.element_size()
+                    inner_size = 1
+                    conv_width = 0
+                    dim_row_count = 0
+                    dim_row_stride = 0
 
                     assert (
                         copy_func is get_conv_copy_spec
@@ -1034,16 +1034,13 @@ class MambaSpecDecodeGPUContext:
                             )
                         if is_conv_state_dim_first():
                             # DS layout: state_len is the slide axis.
-                            self.state_conv_widths[idx] = state.size(2)
-                            self.state_inner_sizes[idx] = 1
-                            self.state_dim_row_count[idx] = state.size(1)
-                            self.state_dim_row_stride[idx] = (
-                                state.stride(1) * state.element_size()
-                            )
+                            conv_width = state.size(2)
+                            dim_row_count = state.size(1)
+                            dim_row_stride = state.stride(1) * elem_size
                         else:
                             # SD layout: dim is contiguous.
-                            self.state_conv_widths[idx] = state.size(1)
-                            self.state_inner_sizes[idx] = state.stride(1)
+                            conv_width = state.size(1)
+                            inner_size = state.stride(1)
                     else:
                         # Temporal state: inner_size = natural elements per
                         # block (prod of inner dims).  The kernel uses this
@@ -1051,9 +1048,8 @@ class MambaSpecDecodeGPUContext:
                         # which gives the correct byte count even when the
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = 0
-                        self.state_inner_sizes[idx] = (
-                            state[0].numel() if state.dim() > 1 else 1
+                        inner_size = (
+                            state.numel() // state.size(0) if state.dim() > 1 else 1
                         )
                         # Temporal copies vectorize with uint64 loads/stores.
                         # The kernel's head/tail handles misalignment for
@@ -1078,10 +1074,25 @@ class MambaSpecDecodeGPUContext:
                                 block_stride_bytes,
                             )
 
-                    self.state_group_indices[idx] = group_local_idx
-                    idx += 1
+                    metadata_values["state_base_addrs"].append(
+                        _reinterpret_u64_as_i64(state.data_ptr())
+                    )
+                    metadata_values["state_block_strides"].append(
+                        block_stride_elems * elem_size
+                    )
+                    metadata_values["state_elem_sizes"].append(elem_size)
+                    metadata_values["state_inner_sizes"].append(inner_size)
+                    metadata_values["state_conv_widths"].append(conv_width)
+                    metadata_values["state_group_indices"].append(group_local_idx)
+                    metadata_values["state_dim_row_count"].append(dim_row_count)
+                    metadata_values["state_dim_row_stride"].append(dim_row_stride)
 
-        assert idx == self.num_states
+        assert len(metadata_values["state_base_addrs"]) == self.num_states
+        for name, values in metadata_values.items():
+            destination = getattr(self, name)
+            destination.copy_(
+                torch.tensor(values, dtype=destination.dtype, device="cpu")
+            )
 
         # Cache per-group block-table base addresses and per-request stride.
         # `block_tables[i]` is the persistent 2D int32 block-table tensor for
@@ -1093,12 +1104,16 @@ class MambaSpecDecodeGPUContext:
             f"all mamba block tables must share stride(0), got {strides}"
         )
         self.block_table_stride_req = int(next(iter(strides)))
-        for i, (bt, aligned_bt) in enumerate(
-            zip(block_tables, aligned_index_block_tables)
+        for destination, tables in (
+            (self.block_table_ptrs, block_tables),
+            (self.aligned_index_block_table_ptrs, aligned_index_block_tables),
         ):
-            self.block_table_ptrs[i] = _reinterpret_u64_as_i64(bt.data_ptr())
-            self.aligned_index_block_table_ptrs[i] = _reinterpret_u64_as_i64(
-                aligned_bt.data_ptr()
+            destination.copy_(
+                torch.tensor(
+                    [_reinterpret_u64_as_i64(bt.data_ptr()) for bt in tables],
+                    dtype=destination.dtype,
+                    device="cpu",
+                )
             )
 
         self.is_initialized = True

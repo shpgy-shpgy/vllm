@@ -13,6 +13,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncsByType,
     get_conv_copy_spec,
     get_temporal_copy_spec,
+    is_conv_state_dim_first,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -832,6 +833,30 @@ def test_gpu_context_ignores_auxiliary_cache_tensors() -> None:
         conv_state.data_ptr(),
         temporal_state.data_ptr(),
     ]
+    assert context.state_block_strides.tolist() == [
+        conv_state.stride(0) * conv_state.element_size(),
+        temporal_state.stride(0) * temporal_state.element_size(),
+    ]
+    assert context.state_elem_sizes.tolist() == [
+        conv_state.element_size(),
+        temporal_state.element_size(),
+    ]
+    if is_conv_state_dim_first():
+        assert context.state_inner_sizes.tolist() == [1, config.temporal_state_dim]
+        assert context.state_conv_widths.tolist() == [conv_state.shape[2], 0]
+        assert context.state_dim_row_count.tolist() == [conv_state.shape[1], 0]
+        assert context.state_dim_row_stride.tolist() == [
+            conv_state.stride(1) * conv_state.element_size(),
+            0,
+        ]
+    else:
+        assert context.state_inner_sizes.tolist() == [
+            conv_state.stride(1),
+            config.temporal_state_dim,
+        ]
+        assert context.state_conv_widths.tolist() == [conv_state.shape[1], 0]
+        assert context.state_dim_row_count.tolist() == [0, 0]
+        assert context.state_dim_row_stride.tolist() == [0, 0]
 
 
 def _run_gpu_postprocess(

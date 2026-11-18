@@ -2,8 +2,48 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
+
+
+def _dequant_mxfp6_torch(
+    x: torch.Tensor, scale: torch.Tensor, float_dtype: torch.dtype, quant_dtype: str
+) -> torch.Tensor:
+    """Dequantize Quark's packed MXFP6 weights without the Quark package."""
+    if x.ndim == 0 or x.shape[-1] == 0 or x.shape[-1] % 3:
+        raise ValueError("Packed MXFP6 weights must have a non-empty 3-byte dimension")
+    packed = x.contiguous().reshape(-1, x.shape[-1]).to(torch.int32)
+    byte0, byte1, byte2 = packed[:, 0::3], packed[:, 1::3], packed[:, 2::3]
+    codes = torch.stack(
+        (
+            byte0 & 0x3F,
+            (byte0 >> 6) | ((byte1 & 0x0F) << 2),
+            (byte1 >> 4) | ((byte2 & 0x03) << 4),
+            byte2 >> 2,
+        ),
+        dim=-1,
+    ).reshape(*x.shape[:-1], -1)
+    if codes.shape[-1] % OCP_MX_BLOCK_SIZE:
+        raise ValueError("Unpacked MXFP6 weights must have complete 32-value groups")
+
+    if quant_dtype == "fp6_e3m2":
+        exponent_bits, mantissa_bits, bias = 3, 2, 3
+    elif quant_dtype == "fp6_e2m3":
+        exponent_bits, mantissa_bits, bias = 2, 3, 1
+    else:
+        raise ValueError(f"Unsupported MXFP6 dtype: {quant_dtype}")
+    sign = torch.where(codes & 0x20 != 0, -1.0, 1.0)
+    exponent = (codes >> mantissa_bits) & ((1 << exponent_bits) - 1)
+    mantissa = (codes & ((1 << mantissa_bits) - 1)).float()
+    normal = (1 + mantissa / (1 << mantissa_bits)) * torch.exp2(exponent.float() - bias)
+    subnormal = mantissa * (2.0 ** (1 - bias - mantissa_bits))
+    values = sign * torch.where(exponent == 0, subnormal, normal)
+    values = values.reshape(*values.shape[:-1], -1, OCP_MX_BLOCK_SIZE)
+    scales = torch.exp2(scale.view(torch.uint8).float() - 127.0)
+    return (values * scales.unsqueeze(-1)).reshape(*codes.shape).to(float_dtype)
 
 
 def _quant_dequant_mxfp6(
@@ -65,12 +105,12 @@ def _dequant_mxfp6(
             dequantize_fp4_fp6_per_group,
         )
         from quark.torch.utils.pack import create_pack_method
-    except ImportError as e:
-        raise ImportError(
-            "The package `amd-quark` is required to use "
-            "MX-FP6 models. Please install it with `pip install "
-            "amd-quark`."
-        ) from e
+    except ImportError:
+        logger.warning_once(
+            "The package `amd-quark` is unavailable; using PyTorch MXFP6 "
+            "weight dequantization."
+        )
+        return _dequant_mxfp6_torch(x, scale, float_dtype, quant_dtype)
 
     pack_method = create_pack_method(None, dtype=quant_dtype)
     unpacked_x = pack_method.unpack(x, reorder=False)

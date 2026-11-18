@@ -1493,16 +1493,13 @@ class CompilationConfig:
                 "and make sure compilation mode is VLLM_COMPILE"
             )
 
-        # MRV1 adjusts cudagraph sizes to be a multiple of uniform_decode_query_len
-        # to avoid: https://github.com/vllm-project/vllm/issues/28207 and temp-fix:
-        # https://github.com/vllm-project/vllm/issues/28207#issuecomment-3504004536
-        # Will be removed in the near future when we have separate cudagraph capture
-        # sizes for decode and mixed prefill-decode.
-        # MRV2 handles cudagraph capture sizing in cudagraph_utils.py
-        # and doesn't need below: https://github.com/vllm-project/vllm/pull/45953
+        # Separate decode and mixed routines can use different capture sizes;
+        # the V1 dispatcher aligns only the former. A single FULL routine
+        # still uses one set of sizes and retains the existing adjustment.
         if (
             not use_v2_model_runner
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+            and not cudagraph_mode.separate_routine()
             and uniform_decode_query_len > 1
         ):
             self.adjust_cudagraph_sizes_for_spec_decode(uniform_decode_query_len)
@@ -1534,10 +1531,15 @@ class CompilationConfig:
         self.cudagraph_mode = cudagraph_mode
         return cudagraph_mode
 
-    def adjust_cudagraph_sizes_for_spec_decode(self, uniform_decode_query_len: int):
+    def get_cudagraph_capture_sizes_for_decode(
+        self, uniform_decode_query_len: int
+    ) -> list[int]:
+        """Align FULL decode captures without changing mixed-batch sizes."""
+        if not self.cudagraph_capture_sizes:
+            return []
         multiple_of = uniform_decode_query_len
-        if not self.cudagraph_capture_sizes or multiple_of <= 1:
-            return
+        if multiple_of <= 1:
+            return list(self.cudagraph_capture_sizes)
 
         assert self.max_cudagraph_capture_size is not None
         rounded_sizes = sorted(
@@ -1561,6 +1563,14 @@ class CompilationConfig:
                 f" or cudagraph_capture_sizes ({self.cudagraph_capture_sizes})"
             )
 
+        return rounded_sizes
+
+    def adjust_cudagraph_sizes_for_spec_decode(self, uniform_decode_query_len: int):
+        if not self.cudagraph_capture_sizes or uniform_decode_query_len <= 1:
+            return
+        rounded_sizes = self.get_cudagraph_capture_sizes_for_decode(
+            uniform_decode_query_len
+        )
         self.max_cudagraph_capture_size = rounded_sizes[-1]
         self.cudagraph_capture_sizes = rounded_sizes
 

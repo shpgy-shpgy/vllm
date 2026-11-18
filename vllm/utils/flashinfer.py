@@ -12,6 +12,7 @@ import importlib.metadata
 import importlib.util
 import os
 import shutil
+import threading
 from collections.abc import Callable
 from typing import Any, NoReturn
 
@@ -26,6 +27,26 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
+
+
+# Preserve the source branch's Qwen3.5 MXFP8 decode dispatch inside the
+# custom op: decode and prefill may have different M in the same compiled graph.
+_QWEN35_MXFP8_B12X_MAX_M = 32
+_QWEN35_MXFP8_B12X_SHAPES = frozenset(
+    {
+        (12288, 2560),
+        (2560, 4096),
+        (18432, 2560),
+        (2560, 9216),
+        (10240, 2560),
+    }
+)
+
+
+def _qwen35_mxfp8_backend(m: int, n: int, k: int) -> str:
+    if m <= _QWEN35_MXFP8_B12X_MAX_M and (n, k) in _QWEN35_MXFP8_B12X_SHAPES:
+        return "b12x"
+    return "cutlass"
 
 
 def flashinfer_bf16_mm(
@@ -356,6 +377,46 @@ autotune = _lazy_import_wrapper(
     "autotune",
     fallback_fn=lambda *args, **kwargs: contextlib.nullcontext(),
 )
+
+
+_AUTOTUNE_DELAY_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def autotune_with_torch_cuda_delay(*args, **kwargs):
+    """Avoid compiling FlashInfer's optional profiling delay kernel."""
+    if not has_flashinfer():
+        yield
+        return
+    autotuner = _get_submodule("flashinfer.autotuner")
+    if autotuner is None or not hasattr(autotuner, "autotune"):
+        yield
+        return
+    autotune_fn = autotuner.autotune
+    module_name = getattr(autotune_fn, "__module__", "")
+    implementation = _get_submodule(module_name) if module_name else None
+    owners = []
+    for module in (autotuner, implementation):
+        if (
+            module is not None
+            and hasattr(module, "delay_kernel")
+            and all(module is not owner for owner in owners)
+        ):
+            owners.append(module)
+
+    def torch_delay(microseconds: int) -> None:
+        torch.cuda._sleep(max(1, int(microseconds) * 1000))
+
+    with _AUTOTUNE_DELAY_LOCK:
+        original = [owner.delay_kernel for owner in owners]
+        for owner in owners:
+            owner.delay_kernel = torch_delay
+        try:
+            with autotune_fn(*args, **kwargs):
+                yield
+        finally:
+            for owner, delay in zip(owners, original, strict=True):
+                owner.delay_kernel = delay
 
 
 @functools.cache
@@ -875,6 +936,25 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
 
+        if backend == "b12x-decode":
+            # The backend is selected inside the custom op because prefill and
+            # decode can execute with different shapes in the same graph.
+            m, packed_k = A.shape
+            n = B.shape[1]
+            backend = "cutlass"
+            if (
+                use_nvfp4
+                and block_size == 16
+                and not use_8x4_sf_layout
+                and dtype == torch.bfloat16
+                and (
+                    (1 <= m <= 64 and (n, packed_k) == (2048, 1024))
+                    or (16 <= m <= 64 and (n, packed_k) == (2048, 3072))
+                    or (m == 64 and (n, packed_k) in ((12288, 1024), (5120, 1024)))
+                )
+            ):
+                backend = "b12x"
+
         return flashinfer_mm_fp4_(
             A,
             B,
@@ -1031,6 +1111,33 @@ if has_flashinfer():
         )
 
     @torch.library.custom_op(
+        "vllm::flashinfer_nvfp4_quantize_128x4",
+        mutates_args=[],
+        device_types="cuda",
+    )
+    def flashinfer_nvfp4_quantize_128x4_op(
+        a: torch.Tensor, a_global_sf: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from flashinfer import SfLayout
+        from flashinfer import nvfp4_quantize as nvfp4_quantize_
+
+        return nvfp4_quantize_(
+            a, a_global_sf, sfLayout=SfLayout.layout_128x4, do_shuffle=False
+        )
+
+    @torch.library.register_fake("vllm::flashinfer_nvfp4_quantize_128x4")
+    def flashinfer_nvfp4_quantize_128x4_fake(
+        a: torch.Tensor, a_global_sf: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, n = a.shape
+        rounded_m = ((m + 127) // 128) * 128
+        rounded_n = (((n // 16) + 3) // 4) * 4
+        return (
+            torch.empty((m, n // 2), dtype=torch.uint8, device=a.device),
+            torch.empty((rounded_m, rounded_n), dtype=torch.uint8, device=a.device),
+        )
+
+    @torch.library.custom_op(
         "vllm::flashinfer_mxfp8_quantize_8x4",
         mutates_args=[],
         device_types="cuda",
@@ -1076,6 +1183,10 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        if backend == "b12x-decode":
+            m, k = A.shape
+            n = B.shape[1]
+            backend = _qwen35_mxfp8_backend(m, n, k)
         return mm_mxfp8_(
             A,
             B,
@@ -1103,6 +1214,21 @@ if has_flashinfer():
         return torch.empty(A.shape[0], B.shape[1], dtype=out_dtype, device=A.device)
 
 
+def flashinfer_mm_mxfp8(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    block_scale_a: torch.Tensor,
+    block_scale_b: torch.Tensor,
+    out_dtype: torch.dtype,
+    backend: str = "cutlass",
+) -> torch.Tensor:
+    """Run MXFP8 GEMM with non-transposed weights and swizzled scales."""
+    assert a.ndim == 2 and b.ndim == 2 and a.shape[1] == b.shape[1]
+    if block_scale_b.ndim != 1:
+        raise ValueError("mm_mxfp8 expects 1D swizzled weight scales for CUTLASS")
+    return mm_mxfp8(a, b.t(), block_scale_a, block_scale_b, out_dtype, backend=backend)
+
+
 def flashinfer_scaled_fp4_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1122,7 +1248,7 @@ def flashinfer_scaled_fp4_mm(
     if alpha is None:
         alpha = torch.ones(1, dtype=torch.float32, device=a.device)
 
-    if backend in ("cutlass", "cudnn"):
+    if backend in ("cutlass", "cudnn", "b12x-decode"):
         block_scale_a = block_scale_a.view(torch.uint8)
         block_scale_b = block_scale_b.view(torch.uint8)
 
@@ -1176,6 +1302,15 @@ def flashinfer_quant_nvfp4_8x4_sf_layout(
     a: torch.Tensor, a_global_sf: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return flashinfer_nvfp4_quantize(a, a_global_sf)
+
+
+def flashinfer_nvfp4_quantize_128x4(
+    a: torch.Tensor, a_global_sf: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize to the NVFP4 scale layout required by the b12x GEMM."""
+    if not has_flashinfer():
+        raise RuntimeError("FlashInfer is required for NVFP4 quantization")
+    return torch.ops.vllm.flashinfer_nvfp4_quantize_128x4(a, a_global_sf)
 
 
 flashinfer_fp8_blockscale_gemm = _lazy_import_wrapper(

@@ -906,7 +906,14 @@ class Qwen3_VisionTransformer(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        from vllm.config import get_current_vllm_config
+        from vllm.mach.mxfp6.qwen35_08b import prepare_vision
+
+        config = get_current_vllm_config()
+        if getattr(config.model_config, "mach_qwen35_08b", False):
+            prepare_vision(self, config)
+        return loaded
 
 
 class Qwen3VLMultiModalDataParser(Qwen2VLMultiModalDataParser):

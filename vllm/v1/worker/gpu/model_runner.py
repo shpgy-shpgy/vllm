@@ -1636,6 +1636,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        draft_processors = getattr(self, "_hybrid_draft_processors", ())
+        if draft_processors:
+            mixed_mode = envs.VLLM_HYBRID_MXFP4_LM_HEAD_MIXED_BATCH_MODE
+            draft_enabled = not (
+                (envs.VLLM_HYBRID_NVFP4_LM_HEAD or envs.VLLM_HYBRID_MXFP4_LM_HEAD)
+                and mixed_mode == "row_split"
+                and np.any(input_batch.is_prefilling_np)
+            )
+            for processor in draft_processors:
+                processor.hybrid_lm_head_enabled = draft_enabled
+        from vllm.v1.worker.gpu.vocab_parallel_sampling import try_sample
+
+        result = try_sample(self, hidden_states, input_batch, grammar_output)
+        if result is not None:
+            return result
+        if (
+            envs.VLLM_HYBRID_NVFP4_LM_HEAD
+            or envs.VLLM_HYBRID_MXFP4_LM_HEAD
+            or envs.VLLM_HYBRID_MXFP8_LM_HEAD
+        ):
+            from vllm.v1.worker.gpu.hybrid_nvfp4 import try_sample
+
+            result = try_sample(self, hidden_states, input_batch, grammar_output)
+            if result is not None:
+                return result
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1745,6 +1770,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.total_len.gpu,
             draft_tokens,
             self.req_states.draft_tokens,
+            output_unique_token_ids=(
+                self.sampler.penalties_state.output_unique_token_ids
+                if self.is_last_pp_rank
+                else None
+            ),
+            num_output_unique_tokens=(
+                self.sampler.penalties_state.num_output_unique_tokens
+                if self.is_last_pp_rank
+                else None
+            ),
+            presence_penalty=(
+                self.sampler.penalties_state.presence_penalty.gpu
+                if self.is_last_pp_rank
+                else None
+            ),
         )
 
         self.model_state.postprocess_state(
@@ -2046,6 +2086,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+
+        if envs.VLLM_MACH_GDN_ORDERED and getattr(
+            getattr(self, "model", None), "_mach_ordered_gdn_prepared", False
+        ):
+            from vllm.mach.mxfp6.ordered_gdn import before_model_run
+
+            before_model_run(self, attn_metadata, batch_desc, dummy_run)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:

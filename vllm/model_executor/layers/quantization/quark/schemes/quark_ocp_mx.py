@@ -8,6 +8,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
+    EmulationMxfp6LinearKernel,
     MxFp4LinearKernel,
     MxFp6LinearKernel,
     Mxfp8LinearKernel,
@@ -44,6 +45,26 @@ from .quark_scheme import QuarkScheme
 logger = init_logger(__name__)
 
 
+def supports_sm120_w6a8(weight: dict | None, activation: dict | None) -> bool:
+    """Recognize the exact Quark format used by the native SM120 backend."""
+    if not isinstance(weight, dict) or not isinstance(activation, dict):
+        return False
+    return (
+        weight.get("dtype") == "fp6_e3m2"
+        and weight.get("qscheme") == "per_group"
+        and weight.get("group_size") == OCP_MX_BLOCK_SIZE
+        and weight.get("scale_format") == "e8m0"
+        and weight.get("symmetric") is True
+        and not weight.get("is_dynamic")
+        and activation.get("dtype") in {"fp8_e4m3", "mxfp8_e4m3"}
+        and activation.get("qscheme") == "per_group"
+        and activation.get("group_size") == OCP_MX_BLOCK_SIZE
+        and activation.get("scale_format") == "e8m0"
+        and activation.get("symmetric") is True
+        and activation.get("is_dynamic") is True
+    )
+
+
 class QuarkOCP_MX(QuarkScheme):
     ocp_mx_linear: MxFp6LinearKernel | MxFp4LinearKernel | Mxfp8LinearKernel
     supported_activation_quant_keys = [*_ACTIVATION_QUANT_KEY_MAP.values(), None]
@@ -54,9 +75,11 @@ class QuarkOCP_MX(QuarkScheme):
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
         scale_block_rows: int = 1,
+        native_sm120_allowed: bool = False,
     ):
         super().__init__(weight_quant_key, activation_quant_key)
         self.scale_block_rows = scale_block_rows
+        self.native_sm120_allowed = native_sm120_allowed
         self.weight_dtype = next(
             dtype
             for dtype, quant_key in _WEIGHT_QUANT_KEY_MAP.items()
@@ -81,10 +104,10 @@ class QuarkOCP_MX(QuarkScheme):
         else:
             self.packed_factor = Fraction(numerator=8, denominator=6)
 
-        if self.is_unpacked:
+        if self.is_unpacked or self.weight_dtype in {"mxfp6_e2m3", "mxfp6_e3m2"}:
             # MXFP8 runs on the shared kernel abstraction, which picks a native
-            # backend where one exists and emulates otherwise. The MXFP4/MXFP6
-            # warnings below do not apply.
+            # backend where one exists and emulates otherwise. MXFP6 selection
+            # also happens later, when the layer shape and dtype are known.
             return
 
         if not current_platform.supports_mx():
@@ -241,7 +264,15 @@ class QuarkOCP_MX(QuarkScheme):
             self.ocp_mx_linear = init_mxfp6_linear_kernel(
                 weight_quant_key=self.weight_quant_key,
                 activation_quant_key=self.activation_quant_key,
+                weight_shape=(output_size_per_partition, input_size_per_partition),
+                params_dtype=params_dtype,
+                native_sm120_allowed=self.native_sm120_allowed,
             )
+            if isinstance(self.ocp_mx_linear, EmulationMxfp6LinearKernel):
+                logger.warning_once(
+                    "Using MXFP6 weight dequantization and activation QDQ "
+                    "emulation for linear layers."
+                )
         elif self.weight_quant_key == kMxfp8Static:
             self.ocp_mx_linear = init_mxfp8_linear_kernel(
                 weight_shape=layer.weight.shape

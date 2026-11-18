@@ -717,6 +717,7 @@ def reduce_segments(
     BLOCK_Q: tl.constexpr,  # int
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
     USE_FP8: tl.constexpr,  # bool
+    ZERO_EMPTY_SEQUENCES: tl.constexpr = False,
     FP8_MIN: tl.constexpr = float8_info.min,
     FP8_MAX: tl.constexpr = float8_info.max,
 ):
@@ -734,6 +735,16 @@ def reduce_segments(
     # sequence len for this particular sequence
     seq_len = tl.load(seq_lens_ptr + seq_idx)
     if seq_len <= 0:
+        if ZERO_EMPTY_SEQUENCES:
+            dims = tl.arange(0, HEAD_SIZE_PADDED)
+            tl.store(
+                output_ptr
+                + query_token_idx * output_stride_0
+                + query_head_idx * output_stride_1
+                + dims,
+                0.0,
+                mask=dims < HEAD_SIZE,
+            )
         return
 
     # number of segments for this particular sequence
@@ -873,6 +884,8 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    split_kv_tile_size: int | None = None,
+    zero_empty_sequences: bool = False,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1120,7 +1133,7 @@ def unified_attention(
         tile_size = TILE_SIZE_PREFILL
     else:
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
-        tile_size = TILE_SIZE_DECODE
+        tile_size = split_kv_tile_size or TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
     if launch_num_warps is not None:
@@ -1220,11 +1233,12 @@ def unified_attention(
             output_stride_0=out.stride(0),
             output_stride_1=out.stride(1),
             block_table_stride=block_table.stride(0),
-            TILE_SIZE=TILE_SIZE_DECODE,
+            TILE_SIZE=tile_size,
             HEAD_SIZE=head_size,
             HEAD_SIZE_PADDED=head_size_padded,
             query_start_len_ptr=cu_seqlens_q,
             BLOCK_Q=BLOCK_Q,
             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
             USE_FP8=output_scale is not None,
+            ZERO_EMPTY_SEQUENCES=zero_empty_sequences,
         )

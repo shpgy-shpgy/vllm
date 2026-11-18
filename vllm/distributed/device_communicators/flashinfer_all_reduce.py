@@ -3,9 +3,11 @@
 
 
 import atexit
+import functools
 import os
 import random
 import threading
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -13,11 +15,15 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
+from vllm._flashinfer_sm120 import (
+    VALIDATED_FLASHINFER_VERSION,
+    is_validated_flashinfer_root,
+)
 from vllm.config.compilation import PassConfig
 from vllm.distributed.device_communicators.all_reduce_utils import (
     FI_MNNVL_ALLREDUCE_MAX_SIZE_MB,
 )
-from vllm.distributed.parallel_state import _node_count
+from vllm.distributed.parallel_state import _node_count, get_node_count
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
@@ -30,7 +36,9 @@ PDL_ADVANCE_LAUNCH_TOKENS = 16
 MiB = 1024 * 1024
 
 fi_ar_available = False
+flashinfer_package = None
 try:
+    import flashinfer as flashinfer_package  # type: ignore[no-redef]
     import flashinfer.comm as flashinfer_comm  # type: ignore[no-redef]
     from flashinfer.comm.mnnvl import (
         TorchDistBackend,  # type: ignore[import-not-found, no-redef]
@@ -39,6 +47,8 @@ try:
     fi_ar_available = hasattr(flashinfer_comm, "allreduce_fusion")
 except ImportError:
     pass
+
+_SM120_TP2_STANDALONE_MAX_WORKSPACE_MB = 64
 
 # Workspace for standalone allreduce and non-quant ar+rms fusion
 _fi_ar_workspace = None
@@ -51,6 +61,33 @@ _fi_ar_quant_workspace = None
 _fi_ar_workspace_failed = False
 _fi_ar_quant_workspace_failed = False
 _fi_ar_workspace_groups: dict[int, ProcessGroup] = {}
+
+
+@functools.cache
+def has_validated_sm120_flashinfer() -> bool:
+    """Whether FlashInfer has the SM120 TP2 patches used by the original path."""
+    if not fi_ar_available or flashinfer_package is None:
+        return False
+    package_file = getattr(flashinfer_package, "__file__", None)
+    if package_file is None:
+        return False
+    return str(
+        getattr(flashinfer_package, "__version__", "")
+    ) == VALIDATED_FLASHINFER_VERSION and is_validated_flashinfer_root(
+        Path(package_file).resolve().parent.parent
+    )
+
+
+@functools.cache
+def _get_trtllm_allreduce_fusion_op():
+    from flashinfer.jit.comm import gen_trtllm_comm_module
+
+    return gen_trtllm_comm_module().build_and_load().trtllm_allreduce_fusion
+
+
+def _trtllm_workspace_is_attached(workspace) -> bool:
+    handles = getattr(workspace, "mem_handles", None)
+    return bool(handles) and all(getattr(handle, "mapped", False) for handle in handles)
 
 
 def _get_tuned_standalone_max_size(
@@ -67,6 +104,53 @@ def _get_tuned_standalone_max_size(
         (capability.to_int(), world_size, _node_count(group))
     )
     return None if max_size_mb is None else int(max_size_mb * MiB)
+
+
+def _is_sm120_device(device: int | str | torch.device | None = None) -> bool:
+    if not current_platform.is_cuda():
+        return False
+    device_id = 0
+    if device is not None:
+        try:
+            if isinstance(device, int):
+                normalized_device = torch.device(f"cuda:{device}")
+            else:
+                normalized_device = (
+                    device if isinstance(device, torch.device) else torch.device(device)
+                )
+        except (RuntimeError, TypeError):
+            return False
+        if normalized_device.index is not None:
+            device_id = normalized_device.index
+    capability = current_platform.get_device_capability(device_id=device_id)
+    return capability is not None and (capability.major, capability.minor) == (12, 0)
+
+
+def should_auto_enable_flashinfer_allreduce(
+    world_size: int,
+    device: int | str | torch.device | None,
+) -> bool:
+    """Select the measured safe default without weakening explicit overrides."""
+    enabled = (
+        world_size == 2
+        and get_node_count() == 1
+        and _is_sm120_device(device)
+        and has_validated_sm120_flashinfer()
+    )
+    if enabled:
+        logger.info_once(
+            "Auto-enabled validated FlashInfer 0.6.18 SM120 TP2 all-reduce."
+        )
+    return enabled
+
+
+def _standalone_max_workspace_size_mb(
+    world_size: int,
+    device: int | str | torch.device | None,
+) -> float | None:
+    if should_auto_enable_flashinfer_allreduce(world_size, device):
+        return _SM120_TP2_STANDALONE_MAX_WORKSPACE_MB
+    return PassConfig.default_fi_allreduce_fusion_max_size_mb().get(world_size)
 
 
 def _create_workspace(
@@ -154,6 +238,17 @@ def _resolve_fi_ar_backend(group: ProcessGroup) -> tuple[str | None, bool]:
         return backend, False
 
     node_count = _node_count(group)
+    if (
+        node_count == 1
+        and dist.get_world_size(group) == 2
+        and current_platform.is_device_capability(120)
+        and has_validated_sm120_flashinfer()
+    ):
+        logger.info_once(
+            "Auto-selected flashinfer allreduce backend: trtllm "
+            "(validated SM120 TP2 path)"
+        )
+        return "trtllm", False
     if node_count == 1:
         # MNNVL decodes faster than TRTLLM on single-node NVSwitch systems
         # (about 3-5% throughput at TP4/TP8 on H200 and B200). Fall back to
@@ -417,8 +512,8 @@ class FlashInferAllReduce:
         if self.world_size == 1:
             return
 
-        default_max_size_mb = PassConfig.default_fi_allreduce_fusion_max_size_mb().get(
-            self.world_size
+        default_max_size_mb = _standalone_max_workspace_size_mb(
+            self.world_size, self.device
         )
         if not default_max_size_mb:
             logger.warning(
@@ -445,10 +540,25 @@ class FlashInferAllReduce:
             else int(default_max_size_mb * MiB)
         )
         self.max_num_tokens = 0
+        self._workspace = None
+        self._workspace_hidden_dim: int | None = None
+        self._workspace_dtype: torch.dtype | None = None
+        self._trtllm_allreduce_op = None
+        self._can_use_trtllm_fast_path = (
+            self.world_size == 2
+            and _node_count(self.group) == 1
+            and current_platform.is_device_capability(120)
+            and has_validated_sm120_flashinfer()
+        )
         self.disabled = False
 
     def _ensure_workspace(self, hidden_dim: int, dtype: torch.dtype) -> bool:
         """Ensure the all reduce workspace is initialized."""
+        if self._workspace is not None:
+            return (
+                hidden_dim == self._workspace_hidden_dim
+                and dtype == self._workspace_dtype
+            )
         if self.max_num_tokens == 0:
             element_size = torch.tensor([], dtype=dtype, device="cpu").element_size()
             self.max_num_tokens = self.max_workspace_size // (hidden_dim * element_size)
@@ -463,6 +573,15 @@ class FlashInferAllReduce:
         if workspace is None:
             self.disabled = True
             return False
+        self._workspace = workspace
+        self._workspace_hidden_dim = hidden_dim
+        self._workspace_dtype = dtype
+        if (
+            self._can_use_trtllm_fast_path
+            and workspace.backend == "trtllm"
+            and _trtllm_workspace_is_attached(workspace)
+        ):
+            self._trtllm_allreduce_op = _get_trtllm_allreduce_fusion_op()
         return True
 
     def should_use_fi_ar(self, input_tensor: torch.Tensor) -> bool:
@@ -518,7 +637,43 @@ class FlashInferAllReduce:
             dtype=input_tensor.dtype,
         )
 
+    def _all_reduce_trtllm_fast(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        """Launch the validated TP2 one-shot op with prevalidated arguments."""
+        workspace = self._workspace
+        op = self._trtllm_allreduce_op
+        assert workspace is not None and op is not None
+        num_tokens, hidden_dim = input_tensor.shape
+        output = torch.empty_like(input_tensor)
+        op(
+            input_tensor.view(-1),
+            self.world_size,
+            self.rank,
+            num_tokens,
+            hidden_dim,
+            workspace.workspace_tensor,
+            False,
+            True,
+            True,
+            False,
+            0,
+            output.view(-1),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            1e-6,
+            None,
+            None,
+            None,
+            0.0,
+        )
+        return output
+
     def all_reduce(self, input_tensor: torch.Tensor) -> torch.Tensor:
+        if self._trtllm_allreduce_op is not None:
+            return self._all_reduce_trtllm_fast(input_tensor)
         num_tokens, hidden_dim = input_tensor.shape
         workspace = get_fi_ar_workspace(
             world_size=self.world_size,
@@ -532,8 +687,8 @@ class FlashInferAllReduce:
             input=input_tensor,
             workspace=workspace,
             pattern=flashinfer_comm.AllReduceFusionPattern.kAllReduce,
-            launch_with_pdl=True,
-            trigger_completion_at_end=num_tokens > PDL_ADVANCE_LAUNCH_TOKENS,
+            launch_with_pdl=False,
+            trigger_completion_at_end=True,
         )
 
     def destroy(self):

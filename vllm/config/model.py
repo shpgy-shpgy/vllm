@@ -225,6 +225,8 @@ class ModelConfig:
     """Whether `tie_word_embeddings` was overridden to `False` because the checkpoint
     contains an `lm_head` of its own. The two may still turn out to be identical, in
     which case they are re-tied once the weights have been loaded."""
+    mach_qwen35_08b: bool = field(default=False, init=False, repr=False)
+    """Whether the Qwen3.5 0.8B Mach optimization is active."""
     hf_config_path: str | None = None
     """Name or path of the Hugging Face config to use. If unspecified, model
     name or path will be used."""
@@ -500,11 +502,14 @@ class ModelConfig:
             "interleave_mm_strings",
             "skip_mm_profiling",
             "mm_ipc_gpu_memory_gb",
+            "mach_qwen35_08b",
         }
 
         from vllm.config.utils import get_hash_factors, hash_factors
 
         factors = get_hash_factors(self, ignored_factors)
+        if self.mach_qwen35_08b:
+            factors["mach_qwen35_08b"] = True
 
         # NOTE: For some models (e.g, Qwen3-VL), whether the MM code path is enabled
         # affects the computation graph of the language model, therefore we add it

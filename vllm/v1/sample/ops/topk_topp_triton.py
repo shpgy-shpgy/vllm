@@ -1727,6 +1727,9 @@ def apply_top_k_top_p_triton(
 
 
 def reset_buffer_cache():
+    from vllm.v1.sample.ops.topk_topp_compact import reset_buffer_cache as reset_compact
+
+    reset_compact()
     _TRITON_BUFFER_CACHE.clear()
     _TRITON_TABLE_CACHE.clear()
     _TRITON_SPLIT_CACHE.clear()

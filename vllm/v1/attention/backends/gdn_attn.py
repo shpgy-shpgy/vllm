@@ -25,7 +25,6 @@ from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     compute_causal_conv1d_metadata,
     mamba_get_block_table_tensor,
-    split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -175,6 +174,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
+        self.supports_draft_decode_metadata_update = (
+            type(self) is GDNAttentionMetadataBuilder
+            and vllm_config.cache_config.mamba_cache_mode == "none"
+            and not vllm_config.cache_config.use_replayssm
+            and not vllm_config.cache_config.use_kda_recoverssm
+        )
 
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
@@ -355,34 +360,49 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         if spec_sequence_masks is None:
-            # V2 already excludes prefills from full decode graphs via
-            # has_prefill. Classify first chunks as prefills to mask recycled
-            # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
-            query_lens_cpu = query_start_loc_cpu.diff()
-            no_prior_state = (query_lens_cpu > 0) & (
-                m.seq_lens_cpu_upper_bound <= query_lens_cpu
-            )
-            # Capture batches also have seq_len == query_len, but are not
-            # prefills.
-            if m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
+            is_prefilling = m.is_prefilling
+            if m.max_query_len <= 1 and (
+                is_prefilling is None
+                or (
+                    not any(is_prefilling.tolist())
+                    if m.num_reqs <= 64
+                    else not is_prefilling.numpy().any()
+                )
+            ):
+                num_decodes = m.num_reqs
+                num_prefills = 0
+                num_decode_tokens = m.num_actual_tokens
+                num_prefill_tokens = 0
             else:
-                no_prior_state = torch.zeros_like(no_prior_state)
-            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-                split_decodes_and_prefills(
-                    m.replace(is_prefilling=no_prior_state),
-                    decode_threshold=1,
-                    treat_short_extends_as_decodes=False,
-                )
-            )
-            # Exclude trailing padding from both prefill counts.
-            if num_prefills:
-                num_prefills -= int((query_lens_cpu[num_decodes:] == 0).sum())
-                num_prefill_tokens = (
-                    int(query_start_loc_cpu[num_decodes + num_prefills])
-                    - num_decode_tokens
-                )
+                query_starts = query_start_loc_cpu.numpy()
+                query_lens = query_starts[1:] - query_starts[:-1]
+                prefill = query_lens > 1
+                if is_prefilling is not None:
+                    # The first chunk must not read a recycled state. Resumed
+                    # one-token chunks can still use the decode kernels.
+                    prefill |= (
+                        (query_lens > 0)
+                        & (m.seq_lens_cpu_upper_bound.numpy() <= query_lens)
+                        & is_prefilling.numpy()
+                    )
+                if not prefill.any():
+                    num_decodes = m.num_reqs
+                    num_prefills = 0
+                    num_decode_tokens = m.num_actual_tokens
+                    num_prefill_tokens = 0
+                else:
+                    num_decodes = int(prefill.argmax())
+                    num_prefills = (
+                        m.num_reqs
+                        - num_decodes
+                        - int((query_lens[num_decodes:] == 0).sum())
+                    )
+                    num_decode_tokens = int(query_starts[num_decodes])
+                    num_prefill_tokens = (
+                        int(query_starts[num_decodes + num_prefills])
+                        - num_decode_tokens
+                    )
             num_spec_decode_tokens = 0
             spec_token_indx = None
             non_spec_token_indx = None
@@ -546,10 +566,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                         cu_seqlens=prefill_query_start_loc,
                     )
                 )
-            elif self.gdn_prefill_backend != "flashinfer":
-                # FlashInfer's chunk kernel consumes cu_seqlens directly and
-                # never reads chunk_indices/chunk_offsets, so skip the FLA
-                # metadata (CPU compute + H2D copies) entirely.
+            elif self.gdn_prefill_backend == "flashinfer":
+                # Reuse the int64 offsets across layers and skip FLA metadata.
+                assert prefill_query_start_loc is not None
+                prefill_query_start_loc = prefill_query_start_loc.to(torch.int64)
+            else:
                 chunk_indices, chunk_offsets = self._build_chunk_metadata(
                     prefill_query_start_loc,
                     prefill_query_start_loc_cpu,
@@ -655,13 +676,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens[num_spec_decodes:].fill_(1)
 
         if self._stage_decode(num_prefills, num_decodes, num_spec_decodes):
-            self.non_spec_state_indices_tensor[:num_decodes].copy_(
-                non_spec_state_indices_tensor, non_blocking=True
+            assert non_spec_state_indices_tensor is not None
+            non_spec_state_indices_tensor = self._stage_decode_indices(
+                non_spec_state_indices_tensor, num_decodes, batch_size
             )
-            non_spec_state_indices_tensor = self.non_spec_state_indices_tensor[
-                :batch_size
-            ]
-            non_spec_state_indices_tensor[num_decodes:].fill_(NULL_BLOCK_ID)
 
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc, non_blocking=True
@@ -730,6 +748,29 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             and num_decodes <= self.decode_cudagraph_max_bs
         )
 
+    def update_draft_decode_metadata(self, metadata: GDNAttentionMetadata) -> None:
+        """Reuse stable state indices for ordinary one-token draft steps."""
+        if not self.supports_draft_decode_metadata_update:
+            raise NotImplementedError(
+                "GDN draft metadata requires Mamba cache mode none"
+            )
+        assert metadata.num_prefills == 0 and metadata.num_spec_decodes == 0
+
+    def _stage_decode_indices(
+        self, indices: torch.Tensor, num_decodes: int, batch_size: int
+    ) -> torch.Tensor:
+        # MRV2 can gather straight into this persistent CUDA graph buffer.
+        if (
+            indices.data_ptr() != self.non_spec_state_indices_tensor.data_ptr()
+            or indices.stride(0) != self.non_spec_state_indices_tensor.stride(0)
+        ):
+            self.non_spec_state_indices_tensor[:num_decodes].copy_(
+                indices, non_blocking=True
+            )
+        staged = self.non_spec_state_indices_tensor[:batch_size]
+        staged[num_decodes:].fill_(NULL_BLOCK_ID)
+        return staged
+
     def update_block_table(
         self,
         metadata: GDNAttentionMetadata,
@@ -773,12 +814,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         if self._stage_decode(m.num_prefills, m.num_decodes, m.num_spec_decodes):
             assert m.non_spec_state_indices_tensor is not None
+            assert non_spec_indices is not None
             batch_size = m.non_spec_state_indices_tensor.shape[0]
-            self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
-                non_spec_indices, non_blocking=True
+            non_spec_indices = self._stage_decode_indices(
+                non_spec_indices, m.num_decodes, batch_size
             )
-            non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
-            non_spec_indices[m.num_decodes :].fill_(NULL_BLOCK_ID)
 
         return replace(
             m,

@@ -109,6 +109,7 @@ def _build_layer(
     layer = types.SimpleNamespace(
         prefix=PREFIX,
         enable_packed_recurrent_decode=False,
+        _try_flashinfer_gdn_mtp_decode=lambda **kwargs: False,
         disable_tp_for_ba_proj=False,
         tp_size=1,
         num_k_heads=H,
@@ -199,6 +200,9 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
     ba = torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
     layer = types.SimpleNamespace(
         prefix=PREFIX,
+        _is_sm120=False,
+        _sm120_ba_private_weight=None,
+        enable_fused_gdn_decode=True,
         enable_fused_gdn_spec_decode=True,
         norm=types.SimpleNamespace(
             weight=torch.empty(V, dtype=torch.bfloat16, device=device)
@@ -392,4 +396,195 @@ def test_fused_model_path_matches_reference(
         reference_layer.kv_cache[1],
         atol=3e-2,
         rtol=3e-2,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(120),
+    reason="FlashInfer GDN MTP requires SM120",
+)
+@pytest.mark.parametrize("accepted", [[1, 1], [2, 4]])
+@torch.inference_mode()
+def test_flashinfer_mtp_matches_fla_recurrence(accepted: list[int]) -> None:
+    """Compare all output and modified states after the same convolution."""
+    mtp = qwen_gdn_linear_attn._get_flashinfer_gdn_mtp_op()
+    if mtp is None:
+        pytest.skip("FlashInfer MTP is unavailable")
+
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    batch, length, pool_size = 2, SPEC_TOKENS, 9
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, H, HV, K, V, CONV_KERNEL, NUM_SPEC
+    )
+    conv_seed = torch.randn(
+        (pool_size, *conv_shape), dtype=torch.bfloat16, device=device
+    )
+    ssm_seed = 0.01 * torch.randn(
+        (pool_size, *ssm_shape), dtype=torch.float32, device=device
+    )
+    conv_weight = 0.1 * torch.randn(
+        CONV_DIM, 1, CONV_KERNEL, dtype=torch.bfloat16, device=device
+    )
+    a_log = 0.1 * torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = 0.1 * torch.randn(HV, dtype=torch.bfloat16, device=device)
+    inputs = 0.1 * torch.randn(
+        batch * length, CONV_DIM, dtype=torch.bfloat16, device=device
+    )
+    a = 0.1 * torch.randn(batch * length, HV, dtype=torch.bfloat16, device=device)
+    b = 0.1 * torch.randn_like(a)
+    metadata = types.SimpleNamespace(
+        spec_state_indices_tensor=torch.tensor(
+            [[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.int32, device=device
+        ),
+        spec_query_start_loc=torch.tensor(
+            [0, length, 2 * length], dtype=torch.int32, device=device
+        ),
+        num_accepted_tokens=torch.tensor(accepted, dtype=torch.int32, device=device),
+        num_spec_decodes=batch,
+        num_spec_decode_tokens=batch * length,
+    )
+
+    def make_layer():
+        layer = types.SimpleNamespace(
+            _is_sm120=True,
+            gqa_interleaved_layout=False,
+            head_k_dim=K,
+            head_v_dim=V,
+            num_k_heads=H,
+            num_v_heads=HV,
+            key_dim=H * K,
+            value_dim=HV * V,
+            hidden_size=2048,
+            tp_size=1,
+            kv_cache=(conv_seed.clone(), ssm_seed.clone()),
+            conv1d=types.SimpleNamespace(weight=conv_weight, bias=None),
+            activation="silu",
+            A_log=a_log,
+            dt_bias=dt_bias,
+        )
+        layer.rearrange_mixed_qkv_strided = types.MethodType(
+            QwenGatedDeltaNetAttention.rearrange_mixed_qkv_strided, layer
+        )
+        return layer
+
+    def run(layer):
+        out = torch.zeros((batch * length, HV, V), dtype=torch.bfloat16, device=device)
+        assert QwenGatedDeltaNetAttention._try_flashinfer_gdn_mtp_decode(
+            layer, inputs.clone(), b, a, out, metadata
+        )
+        return out
+
+    actual_layer = make_layer()
+    actual = run(actual_layer)
+    fallback_layer = make_layer()
+    with patch.object(
+        qwen_gdn_linear_attn,
+        "_get_flashinfer_gdn_mtp_op",
+        return_value=MagicMock(side_effect=RuntimeError("exercise fallback")),
+    ):
+        reference = run(fallback_layer)
+    torch.testing.assert_close(
+        actual_layer.kv_cache[0], fallback_layer.kv_cache[0], rtol=0, atol=0
+    )
+    torch.testing.assert_close(actual, reference, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(
+        actual_layer.kv_cache[1], fallback_layer.kv_cache[1], rtol=3e-2, atol=3e-2
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(120),
+    reason="FlashInfer fused GDN decode requires SM120",
+)
+@pytest.mark.parametrize("batch", [1, 4])
+@torch.inference_mode()
+def test_flashinfer_fused_decode_matches_fla(batch: int) -> None:
+    """The original 35B geometry must match the packed FLA state update."""
+    fused, supported = qwen_gdn_linear_attn._get_flashinfer_gdn_decode_ops()
+    if fused is None or supported is None:
+        pytest.skip("FlashInfer fused decode is unavailable")
+
+    torch.manual_seed(38)
+    device = torch.device("cuda")
+    key_heads, value_heads, hidden, dim = 16, 48, 5120, 128
+    qkv_dim = (2 * key_heads + value_heads) * dim
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, key_heads, value_heads, dim, dim, CONV_KERNEL, 0
+    )
+    conv_seed = 0.05 * torch.randn(
+        (batch + 1, *conv_shape), dtype=torch.bfloat16, device=device
+    )
+    ssm_seed = 0.01 * torch.randn(
+        (batch + 1, *ssm_shape), dtype=torch.float32, device=device
+    )
+    weight_ba = 0.01 * torch.randn(
+        (2 * value_heads, hidden), dtype=torch.bfloat16, device=device
+    )
+    conv_weight = 0.1 * torch.randn(
+        (qkv_dim, 1, CONV_KERNEL), dtype=torch.bfloat16, device=device
+    )
+    hidden_states = torch.randn((batch, hidden), dtype=torch.bfloat16, device=device)
+    mixed_qkv = 0.1 * torch.randn((batch, qkv_dim), dtype=torch.bfloat16, device=device)
+    ba = torch.nn.functional.linear(hidden_states, weight_ba)
+    b, a = ba.chunk(2, dim=-1)
+    a_log = 0.1 * torch.randn(value_heads, dtype=torch.float32, device=device)
+    dt_bias = 0.1 * torch.randn(value_heads, dtype=torch.bfloat16, device=device)
+    metadata = types.SimpleNamespace(
+        num_actual_tokens=batch,
+        non_spec_state_indices_tensor=torch.arange(
+            1, batch + 1, dtype=torch.int32, device=device
+        ),
+    )
+
+    def make_layer():
+        layer = types.SimpleNamespace(
+            _is_sm120=True,
+            gqa_interleaved_layout=False,
+            hidden_size=hidden,
+            head_k_dim=dim,
+            head_v_dim=dim,
+            num_k_heads=key_heads,
+            num_v_heads=value_heads,
+            conv_kernel_size=CONV_KERNEL,
+            tp_size=1,
+            tp_rank=0,
+            disable_tp_for_ba_proj=False,
+            in_proj_ba=types.SimpleNamespace(weight=weight_ba),
+            _flashinfer_gdn_w_ba=None,
+            _flashinfer_gdn_w_ba_key=None,
+            _flashinfer_gdn_conv_bias=None,
+            _flashinfer_gdn_conv_bias_key=None,
+            kv_cache=(conv_seed.clone(), ssm_seed.clone()),
+            conv1d=types.SimpleNamespace(weight=conv_weight, bias=None),
+            activation="silu",
+            A_log=a_log,
+            dt_bias=dt_bias,
+        )
+        for name in ("_get_flashinfer_gdn_w_ba", "_get_flashinfer_gdn_conv_bias"):
+            setattr(
+                layer,
+                name,
+                types.MethodType(getattr(QwenGatedDeltaNetAttention, name), layer),
+            )
+        return layer
+
+    actual_layer = make_layer()
+    actual = torch.zeros((batch, value_heads, dim), dtype=torch.bfloat16, device=device)
+    assert QwenGatedDeltaNetAttention._try_flashinfer_gdn_decode(
+        actual_layer, hidden_states, mixed_qkv.clone(), actual, metadata
+    )
+    reference_layer = make_layer()
+    reference = torch.zeros_like(actual)
+    QwenGatedDeltaNetAttention._forward_core_decode_non_spec(
+        reference_layer, mixed_qkv.clone(), b, a, reference, metadata
+    )
+    torch.testing.assert_close(
+        actual_layer.kv_cache[0], reference_layer.kv_cache[0], rtol=0, atol=0
+    )
+    torch.testing.assert_close(actual, reference, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(
+        actual_layer.kv_cache[1], reference_layer.kv_cache[1], rtol=3e-2, atol=3e-2
     )

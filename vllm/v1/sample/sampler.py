@@ -352,6 +352,7 @@ class Sampler(nn.Module):
             sampling_metadata.generators,
             sampling_metadata.top_k,
             sampling_metadata.top_p,
+            sampling_metadata.top_k_max,
         )
 
         if greedy_sampled is None:
@@ -490,7 +491,8 @@ class Sampler(nn.Module):
         if sampling_metadata.no_penalties:
             return logits
 
-        assert sampling_metadata.prompt_token_ids is not None
+        if not sampling_metadata.presence_penalties_only:
+            assert sampling_metadata.prompt_token_ids is not None
         return apply_all_penalties(
             logits,
             sampling_metadata.prompt_token_ids,
@@ -498,4 +500,5 @@ class Sampler(nn.Module):
             sampling_metadata.frequency_penalties,
             sampling_metadata.repetition_penalties,
             output_token_ids,
+            presence_penalties_only=sampling_metadata.presence_penalties_only,
         )

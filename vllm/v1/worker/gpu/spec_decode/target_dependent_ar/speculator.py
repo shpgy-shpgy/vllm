@@ -121,12 +121,20 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         # Draft prefill reuses the target model's attention metadata at
         # runtime, so capture builds its dummy metadata through the target
         # model runner's builders and buffers.
-        assert self.prefill_cudagraph_manager is not None
-        if self.prefill_cudagraph_manager.use_breakable_cg:
-            self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
+        prefill_manager = self.prefill_cudagraph_manager
+        assert prefill_manager is not None
+        if prefill_manager.use_breakable_cg:
+            prefill_manager.init_breakable_cg_runner(self.model)
+
+        def warmup_capture_stream(manager: SpeculatorCudaGraphManager) -> None:
+            from vllm.model_executor.kernels.linear.mxfp6.sm120 import (
+                warmup_sm120_stream,
+            )
+
+            warmup_sm120_stream(self.model, manager.capture_token_counts())
 
         self.on_prefill_begin(self.max_num_reqs)
-        self.prefill_cudagraph_manager.capture(
+        prefill_manager.capture(
             self._prefill,
             self.model_state,
             self.target_input_buffers,
@@ -134,6 +142,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             self.target_attn_groups,
             self.kv_cache_config,
             progress_bar_desc="Capturing prefill CUDA graphs",
+            capture_stream_warmup=lambda: warmup_capture_stream(prefill_manager),
         )
         self.on_prefill_end(self.max_num_reqs)
 
@@ -142,13 +151,14 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
 
         self.on_multi_step_decode_begin(self.max_num_reqs)
         # Capture either the fused decode loop or one decode step per graph.
-        assert self.decode_cudagraph_manager is not None
+        decode_manager = self.decode_cudagraph_manager
+        assert decode_manager is not None
         decode_fn = (
             self._generate_fused_drafts
             if self.supports_decode_metadata_update
             else self._generate_draft
         )
-        self.decode_cudagraph_manager.capture(
+        decode_manager.capture(
             decode_fn,
             self.model_state,
             self.input_buffers,
@@ -158,6 +168,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing decode CUDA graphs",
             specialize_spec_tokens=self.supports_decode_metadata_update
             and self.speculative_config.uses_dynamic_speculative_decoding(),
+            capture_stream_warmup=lambda: warmup_capture_stream(decode_manager),
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 

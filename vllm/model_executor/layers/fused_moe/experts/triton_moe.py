@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     _prepare_expert_assignment,
+    _triton_moe_sum,
     _weights_host_resident,
     invoke_fused_moe_triton_kernel,
     invoke_fused_moe_wna16_triton_kernel,
@@ -37,8 +38,8 @@ from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
     swiglu_limit_func,
 )
-from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-    is_deep_gemm_e8m0_used,
+from vllm.model_executor.layers.quantization.utils.fp8_utils_moe_fused import (
+    silu_mul_per_token_group_quant_fp8_rowmajor,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     FP8_DTYPE,
@@ -517,23 +518,26 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
 
         a2q_scale: torch.Tensor | None = None
 
-        # Fuse SiLU+Mul + FP8 block quantize into a single kernel
-        # when conditions permit (gated SiLU, fp8 block quant with
-        # group_size=128, no LoRA requiring the BF16 intermediate).
-        # The fused kernel has no clamp parameter, so a configured
-        # SwiGLU clamp limit falls through to the unfused path.
+        # LoRA and quantization emulation need the BF16 intermediate, and
+        # clamped SwiGLU must use the activation path that applies the clamp.
         if (
             activation == MoEActivation.SILU
             and self.activation_config.clamp_limit is None
             and self.quant_config.use_fp8_w8a8
-            and self.block_shape == [128, 128]
+            and current_platform.is_cuda()
+            and self.block_shape is not None
+            and self.block_shape[1] > 0
+            and self.block_shape[1] & (self.block_shape[1] - 1) == 0
+            and a2_scale is None
+            and not self.per_act_token_quant
+            and not self.quantization_emulation
             and lora_context is None
-            and not is_deep_gemm_e8m0_used()
         ):
-            qintermediate_cache2, a2q_scale = ops.silu_and_mul_per_block_quant(
-                intermediate_cache1.view(-1, N),
-                group_size=128,
-                quant_dtype=current_platform.fp8_dtype(),
+            qintermediate_cache2, a2q_scale = (
+                silu_mul_per_token_group_quant_fp8_rowmajor(
+                    intermediate_cache1.view(-1, N),
+                    group_size=self.block_shape[1],
+                )
             )
         else:
             self.activation(
@@ -650,7 +654,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             # alignment dropped, or the zeros the `-1` blocks wrote.
             ops.moe_sum(input, output, topk_ids, expert_map)
         else:
-            ops.moe_sum(input, output)
+            _triton_moe_sum(input, output)
 
 
 class TritonWNA16Experts(TritonExperts):

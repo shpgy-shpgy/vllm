@@ -65,6 +65,8 @@ class Sampler:
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
         logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
         bad_words_state = BadWordsState(vllm_config, lp_req_state)
+        self.logit_bias_state = logit_bias_state
+        self.bad_words_state = bad_words_state
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
@@ -83,6 +85,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self._extra_logits_processing = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -95,12 +98,17 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        needs_processing |= self.thinking_budget_state.add_request(
+        extra_processing = self.thinking_budget_state.add_request(
             req_idx, sampling_params
         )
-        for processor in self.logits_processors:
-            needs_processing |= processor.add_request(req_idx, sampling_params)
+        needs_processing |= extra_processing
+        for index, processor in enumerate(self.logits_processors):
+            modifies_logits = processor.add_request(req_idx, sampling_params)
+            needs_processing |= modifies_logits
+            if index >= 3:
+                extra_processing |= modifies_logits
         self.needs_logits_processing[req_idx] = needs_processing
+        self._extra_logits_processing[req_idx] = extra_processing
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
@@ -130,6 +138,158 @@ class Sampler:
             return None
         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
         return num_logprobs, max_token_ids
+
+    def get_vocab_parallel_sampling_params(
+        self, input_batch: InputBatch
+    ) -> tuple[str, int, float, float, bool] | None:
+        """Return params for a semantics-preserving vocab-parallel fast path.
+
+        The model-level helpers bypass the full-vocabulary logits gather and
+        therefore can only be used when every active request has the same,
+        supported sampling mode. Any feature that needs materialized logits
+        falls back to the regular sampler.
+        """
+        idx_mapping_np = input_batch.idx_mapping_np
+        if (
+            idx_mapping_np.size == 0
+            or self.compute_nans
+            or self.return_sampling_mask
+            or self.trace_replay_state is not None
+            or np.any(self._extra_logits_processing[idx_mapping_np])
+        ):
+            return None
+
+        use_penalty = self.penalties_state.use_penalty[idx_mapping_np]
+        has_penalty = bool(np.any(use_penalty))
+        presence_only = False
+        if has_penalty:
+            repetition_penalties = self.penalties_state.repetition_penalty.np[
+                idx_mapping_np
+            ]
+            frequency_penalties = self.penalties_state.frequency_penalty.np[
+                idx_mapping_np
+            ]
+            presence_only = bool(
+                np.all(repetition_penalties == 1.0)
+                and np.all(frequency_penalties == 0.0)
+            )
+            if not presence_only:
+                return None
+
+        if (
+            self.sampling_states.max_num_logprobs(idx_mapping_np) != NO_LOGPROBS
+            or self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np) > 0
+            or np.any(self.logit_bias_state.use_logit_bias[idx_mapping_np])
+            or np.any(self.bad_words_state.num_bad_words.np[idx_mapping_np] != 0)
+        ):
+            return None
+
+        temperatures = self.sampling_states.temperature.np[idx_mapping_np]
+        top_ks = self.sampling_states.top_k.np[idx_mapping_np]
+        top_ps = self.sampling_states.top_p.np[idx_mapping_np]
+        min_ps = self.sampling_states.min_p.np[idx_mapping_np]
+
+        # Top-k/top-p/min-p preserve argmax, but requiring their default values
+        # keeps this guard deliberately narrow and makes warmup exercise the
+        # regular sampler kernels.
+        default_filters = (
+            np.all(top_ks == self.sampling_states.vocab_size)
+            and np.all(top_ps == 1.0)
+            and np.all(min_ps == 0.0)
+        )
+        if np.all(temperatures == 0.0):
+            if (
+                not presence_only
+                and default_filters
+                and not self.sampling_states.any_explicit_seed(idx_mapping_np)
+            ):
+                return (
+                    "greedy",
+                    self.sampling_states.vocab_size,
+                    1.0,
+                    0.0,
+                    False,
+                )
+            return None
+
+        if (
+            self.use_fp64_gumbel
+            or self.sampling_states.any_explicit_seed(idx_mapping_np)
+            or np.any(temperatures <= 0.0)
+            or not np.all(temperatures == temperatures[0])
+            or not np.all(min_ps == 0.0)
+        ):
+            return None
+
+        temperature = float(temperatures[0])
+        if default_filters:
+            if presence_only:
+                return None
+            return (
+                "full",
+                self.sampling_states.vocab_size,
+                1.0,
+                temperature,
+                False,
+            )
+
+        top_k = int(top_ks[0])
+        top_p = float(top_ps[0])
+        if (
+            top_k <= 0
+            or top_k > 64
+            or top_p <= 0.0
+            or top_p > 1.0
+            or not np.all(top_ks == top_k)
+            or not np.all(top_ps == top_p)
+        ):
+            return None
+        return ("topk", top_k, top_p, temperature, presence_only)
+
+    def get_vocab_parallel_presence_inputs(
+        self, input_batch: InputBatch
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Return per-row penalties and persistent output-token statistics."""
+        request_indices = input_batch.idx_mapping
+        presence_penalties = self.penalties_state.presence_penalty.gpu.index_select(
+            0, request_indices.to(torch.int64)
+        )
+        return (
+            presence_penalties,
+            self.penalties_state.output_bin_counts,
+            request_indices,
+            self.penalties_state.output_unique_token_ids,
+            self.penalties_state.num_output_unique_tokens,
+        )
+
+    def make_sampler_output(
+        self,
+        sampled: torch.Tensor,
+        input_batch: InputBatch,
+        *,
+        num_nans: torch.Tensor | None = None,
+    ) -> SamplerOutput:
+        """Build the standard one-token output for a pre-sampled batch."""
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.req_states.prefill_len.gpu,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled.view(-1, 1),
+            logprobs_tensors=None,
+            num_nans=num_nans,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
     def __call__(
         self,

@@ -1060,6 +1060,22 @@ class Platform:
                 block_size=-1,
             ).page_size_bytes
 
+        # The original 4B Ordered GDN uses private page padding for deferred
+        # state. vLLM 0.33 chooses a smaller hybrid page, so include this space
+        # while planning the common attention/Mamba page, before allocation.
+        from vllm.mach.mxfp6.ordered_defaults import needs_page_scratch
+
+        hf_text = model_config.hf_text_config
+        if (
+            getattr(hf_text, "model_type", None) == "qwen3_5_text"
+            and getattr(hf_text, "hidden_size", None) == 2560
+        ):
+            state_dtypes = model_cls.get_mamba_state_dtype_from_config(vllm_config)
+            if needs_page_scratch(vllm_config, state_dtypes[-1]):
+                from vllm.mach.mxfp6.gdn.ordered_m16_deferred import SCRATCH_PAGE_ELEMS
+
+                mamba_page_size += SCRATCH_PAGE_ELEMS * 4
+
         if mamba_page_size == 0:
             return
 

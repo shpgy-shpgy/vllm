@@ -50,6 +50,90 @@ In vLLM V1, the default preemption mode is `RECOMPUTE` rather than `SWAP`, as re
 
 Chunked prefill allows vLLM to process large prefills in smaller chunks and batch them together with decode requests. This feature helps improve both throughput and latency by better balancing compute-bound (prefill) and memory-bound (decode) operations.
 
+Hybrid models disable prefix caching by default, matching the optimized branch.
+Use `--enable-prefix-caching` when requests can reuse prefixes; its state
+management can add overhead when prefixes are rarely reused.
+
+For Qwen3.5 0.8B NVFP4 on SM120 with the V2 runner and aligned prefix caching,
+the scheduler can defer a lone waiting prefill by one step to combine arrivals.
+Set `VLLM_GDN_PREFILL_COALESCE=0` to disable this behavior.
+
+On SM120, compatible FP32 GDN state pools can use FlashInfer's fused decode
+and speculative MTP recurrence. The FlashInfer MTP launcher cache is reset
+when the state-pool layout changes; set `VLLM_GDN_MTP_RESET_POOL_CACHE=0` to
+disable the reset. Unsupported layouts use the regular GDN implementation.
+
+`VLLM_NVFP4_SM120_B12X_DECODE=1` enables the original experimental b12x
+route for its measured small-batch NVFP4 matrix shapes. Other shapes use
+CUTLASS. It is disabled by default and keeps activation/quantization fusion.
+
+For the original SM120 Qwen3.5-4B MXFP8 profile, the automatic FlashInfer
+linear backend dispatches its measured decode matrix shapes to B12x at up to
+32 rows and uses CUTLASS for other shapes. Explicit backend selection and the
+original model, parallelism, LoRA and speculative-decoding conditions remain
+in effect.
+
+`VLLM_USE_FLASHINFER_SAMPLER` defaults to `0`, allowing eligible small top-k
+batches to use the fused Triton sampler; set it to `1` to opt in to FlashInfer
+top-k/top-p sampling. This does not control the separate hybrid lm-head
+`VLLM_HYBRID_NVFP4_LM_HEAD_USE_FLASHINFER_TOPK` option.
+
+On SM120, FlashInfer can use split-KV attention for a single eligible BF16
+decode request. Set `VLLM_SMALL_BATCH_ATTN=0` to disable this path.
+For eligible Qwen3.5 hybrid models, FlashInfer also stores K and V in separate
+head slots; set `VLLM_FLASHINFER_SEPARATE_KV_HEADS=0` to retain the packed
+layout.
+
+`VLLM_MXFP6_SM120_BA_GEMV=1` enables an optional BF16 BA projection for the
+Qwen3.5-2B and 4B shapes on SM120. It requires a compatible `b12x` installation.
+Small batches use a GEMV
+with a different floating-point reduction order, so generated tokens can
+differ. Other shapes use the ordinary linear projection. The default is off.
+
+`VLLM_HYBRID_NVFP4_LM_HEAD=1` enables an experimental NVFP4 candidate search
+for a BF16 language-model head on SM120 with the V1 or V2 runner. It keeps the BF16
+head and a quantized copy, selects candidates using NVFP4, and recomputes those
+candidate scores with BF16 weights. `VLLM_HYBRID_NVFP4_LM_HEAD_CANDIDATES`
+sets the candidate count (default 128);
+`VLLM_HYBRID_NVFP4_LM_HEAD_USE_FLASHINFER_TOPK=1` selects FlashInfer top-k
+(the default). Because candidate selection is approximate, its result can
+differ from the full BF16 head. The extra copy also uses GPU memory; for a
+248320 × 2048 head it occupies approximately 273 MiB per rank.
+
+The compact path handles greedy and top-k sampling. Requests that need full
+logits, such as logprobs or unsupported logit processors, use the ordinary
+head. The model CUDA graph can still be used. The head itself runs outside
+that graph; `VLLM_HYBRID_NVFP4_LM_HEAD_CUDAGRAPH=1` separately captures head
+stages for up to 64 request rows, with additional startup time and GPU memory.
+It is on by default and can be set to `0` to disable capture. Unsupported graph
+cases use the ordinary compact path. The generic hybrid-head flag is off by
+default. Separately, qualified Qwen3.5-2B/4B MXFP8 models can automatically use
+the original Mach K128 greedy head; for 4B the automatic K2048 full-score path
+also leaves non-candidate scores approximate. Explicit hybrid-head settings
+take precedence over this automatic policy.
+
+`VLLM_HYBRID_MXFP4_LM_HEAD=1` and `VLLM_HYBRID_MXFP8_LM_HEAD=1` enable the
+corresponding MXFP4 and MXFP8 candidate searches. Their `CANDIDATES` and
+`USE_FLASHINFER_TOPK` environment variables use the same defaults as NVFP4.
+If more than one hybrid head is enabled, NVFP4 takes precedence, followed by
+MXFP4 and MXFP8. The BF16 head is retained for candidate refinement and for
+requests requiring full logits. The `row_split` and `draft_all` values of
+`VLLM_HYBRID_MXFP4_LM_HEAD_MIXED_BATCH_MODE` use the BF16 head for prefill rows
+and the hybrid NVFP4/MXFP4 head for decode rows; the default `all` uses the
+hybrid path for both.
+
+For the original Qwen3.5-4B block-FP8 profile, `VLLM_MACH_FP8_N64=1`,
+`VLLM_MACH_FP8_ORDERED=1`, and `VLLM_MACH_FP8_SILU=1` independently enable
+the native N64 GEMM, ordered small-batch GEMM, and fused SiLU/FP8 quantization.
+N64 GEMM and fused SiLU require their corresponding prebuilt vllm-mach
+extensions; the ordered GEMM uses Triton. The paths retain the original shape
+and runtime checks. `VLLM_MACH_FP8_FA2=1` enables the original mixed
+prefill/decode FA2 split when its attention layout is eligible. Optional
+original compiler recipes can be selected with `VLLM_MACH_FP8_COMPILE_MODE`
+or `VLLM_MACH_MXFP8_COMPILE_CHOICES=1`; only matching generated kernels use
+those recipes. `VLLM_MACH_MOE_PROJECTION_TUNING=1` enables the original
+qualified Qwen3.5-35B TP2 projection configuration table.
+
 In V1, **chunked prefill is enabled by default whenever possible**. With chunked prefill enabled, the scheduling policy prioritizes decode requests. It batches all pending decode requests before scheduling any prefill operations. When there are available tokens in the `max_num_batched_tokens` budget, it schedules pending prefills. If a pending prefill request cannot fit into `max_num_batched_tokens`, it automatically chunks it.
 
 This policy has two benefits:

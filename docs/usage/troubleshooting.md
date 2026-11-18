@@ -40,6 +40,23 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 - `export NCCL_DEBUG=TRACE` to turn on more logging for NCCL.
 - `export VLLM_TRACE_FUNCTION=1` to record all function calls for inspection in the log files to tell which function crashes or hangs. (WARNING: This flag will slow down the token generation by **over 100x**. Do not use unless absolutely needed.)
 
+## NVIDIA Xid events
+
+Each NVIDIA CUDA worker subscribes to NVML Xid events for its physical GPU.
+Events include the GPU index, UUID, PCI address, and Xid code. MIG instances
+are not currently supported. Set `VLLM_XID_MONITOR=log` to report events
+without stopping the worker, or `VLLM_XID_MONITOR=off` to disable monitoring.
+
+The default `VLLM_XID_MONITOR=fail` exits the worker with code 70 for Xids
+`13, 31, 32, 43, 46, 48, 62, 64, 79, 94, 95, 109, 110, 119, 120, 140, 143,
+158`. Other Xids are logged. Registration failures prevent startup in `fail`
+mode; later monitor failures exit with code 71. The API server exits nonzero
+on an unexpected engine failure unless it is configured to stay alive.
+
+Xid events are GPU-wide and can originate from another process on the same
+device. NVML only reports events after subscription and may not deliver every
+kernel Xid message; inspect the host kernel log for additional details.
+
 ## Breakpoints
 
 Setting normal `pdb` breakpoints may not work in vLLM's codebase if they are executed in a subprocess. You will experience something like:

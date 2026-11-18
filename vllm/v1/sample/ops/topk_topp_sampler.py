@@ -15,6 +15,9 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON
 
 if HAS_TRITON:
+    from vllm.v1.sample.ops.topk_topp_compact import (
+        apply_top_k_top_p_and_sample_small_topk_parallel_triton,
+    )
     from vllm.v1.sample.ops.topk_topp_triton import (
         _topk_topp,
         _topp_split_mask,
@@ -239,6 +242,7 @@ class TopKTopPSampler(nn.Module):
         super().__init__()
         self.logprobs_mode = logprobs_mode
         self.use_fp64_gumbel = use_fp64_gumbel
+        self._triton_sample_seeds: torch.Tensor | None = None
         if current_platform.is_cuda():
             # FlashInfer doesn't expose post-top-k/top-p logits/logprobs,
             # so it can't be used when the configured mode requires them.
@@ -295,11 +299,32 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        top_k_max: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """PyTorch-native implementation of top-k and top-p sampling.
 
         The logits tensor may be updated in-place.
         """
+        if (
+            self.logprobs_mode not in PROCESSED_LOGPROBS_MODES
+            and HAS_TRITON
+            and current_platform.is_cuda()
+            and logits.shape[0] >= 8
+            and k is not None
+            and top_k_max is not None
+            and top_k_max <= 64
+            and not generators
+            and not self.use_fp64_gumbel
+        ):
+            logger.info_once(
+                "Using parallel fused Triton top-k/top-p compact sampling fast path.",
+                scope="global",
+            )
+            seeds = self._get_triton_sample_seeds(logits.shape[0], logits.device)
+            return apply_top_k_top_p_and_sample_small_topk_parallel_triton(
+                logits, k, p, seeds, top_k_max
+            ), None
+
         logits = apply_top_k_top_p(logits, k, p)
         logits_to_return = None
         if self.logprobs_mode == "processed_logits":
@@ -318,6 +343,7 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        top_k_max: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """More optimized implementation for top-k and top-p sampling."""
         # Fall back to the PyTorch-native path when FlashInfer has nothing
@@ -330,9 +356,9 @@ class TopKTopPSampler(nn.Module):
                     "per-request generators. Falling back to "
                     "PyTorch-native implementation."
                 )
-            return self.forward_native(logits, generators, k, p)
+            return self.forward_native(logits, generators, k, p, top_k_max)
         if self.use_fp64_gumbel:
-            return self.forward_native(logits, generators, k, p)
+            return self.forward_native(logits, generators, k, p, top_k_max)
         assert self.logprobs_mode not in PROCESSED_LOGPROBS_MODES, (
             "FlashInfer does not support returning logits/logprobs"
         )
@@ -347,6 +373,7 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        top_k_max: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CPU Gumbel-max sampling with per-token SplitMix64 noise.
 
@@ -405,6 +432,7 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        top_k_max: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Optimized ROCm/aiter path."""
         if self.on_gfx1250:
@@ -487,6 +515,7 @@ class TopKTopPSampler(nn.Module):
         generators: dict[int, torch.Generator],
         k: torch.Tensor | None,
         p: torch.Tensor | None,
+        top_k_max: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if generators:
             logger.warning_once(
@@ -496,6 +525,17 @@ class TopKTopPSampler(nn.Module):
             )
             return self.forward_native(logits, generators, k, p)
         return xpu_sample(logits, k, p, self.logprobs_mode)
+
+    def _get_triton_sample_seeds(
+        self, batch_size: int, device: torch.device
+    ) -> torch.Tensor:
+        seeds = self._triton_sample_seeds
+        if seeds is None or seeds.device != device or seeds.shape[0] < batch_size:
+            seeds = torch.empty((batch_size,), dtype=torch.int64, device=device)
+            self._triton_sample_seeds = seeds
+        seeds = seeds[:batch_size]
+        seeds.random_()
+        return seeds
 
 
 def apply_top_k_top_p(

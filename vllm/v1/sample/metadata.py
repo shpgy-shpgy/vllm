@@ -53,3 +53,9 @@ class SamplingMetadata:
     # When non-None, use ``holder.has_tracked_requests()`` to see if this batch applies
     # thinking-token-budget logits (holder may exist with an empty tracking set).
     thinking_budget_state_holder: ThinkingBudgetStateHolder | None = None
+
+    # Maximum top-k in the active batch, computed from CPU request state.
+    top_k_max: int | None = None
+
+    # Whether presence is the only enabled penalty in this batch.
+    presence_penalties_only: bool = False

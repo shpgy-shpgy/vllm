@@ -24,6 +24,37 @@ from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 
+def use_qwen35_mxfp8_decode(config) -> bool:
+    """Use the source branch's measured SM120 Qwen3.5 MXFP8 decode path."""
+    model = config.model_config
+    if model is None:
+        return False
+    hf = model.hf_text_config
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+        and model.dtype == torch.bfloat16
+        and model.quantization == "compressed-tensors"
+        and getattr(hf, "model_type", None) == "qwen3_5_text"
+        and getattr(hf, "hidden_size", None) == 2560
+        and getattr(hf, "intermediate_size", None) == 9216
+        and config.kernel_config.linear_backend == "auto"
+        and config.parallel_config.tensor_parallel_size == 1
+        and config.lora_config is None
+        and config.speculative_config is None
+    ):
+        return False
+    try:
+        from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl import (
+            _b12x_mxfp8_dsl_supported,
+        )
+        from flashinfer.jit.cpp_ext import get_cuda_version
+
+        return _b12x_mxfp8_dsl_supported() and get_cuda_version().major >= 13
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError):
+        return False
+
+
 def _check_mm_mxfp8_shape(weight_shape: tuple[int, int]) -> tuple[bool, str | None]:
     N, K = weight_shape
     if K < 128:
@@ -83,6 +114,27 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         replace_parameter(layer, "weight", weight.contiguous())
         replace_parameter(layer, "weight_scale", weight_scale_swizzled.contiguous())
 
+        from vllm.config import get_current_vllm_config_or_none
+        from vllm.mach.mxfp6.qwen35_08b import LLM_SHAPES, NATIVE_BACKEND
+
+        config = get_current_vllm_config_or_none()
+        layer.mxfp8_backend = (
+            "b12x-decode"
+            if config is not None and use_qwen35_mxfp8_decode(config)
+            else "cutlass"
+        )
+        if (
+            config is not None
+            and getattr(config.model_config, "mach_qwen35_08b", False)
+            and (N, K) in LLM_SHAPES
+        ):
+            from .mxfp6_sm120 import load_mxfp6_sm120_mxfp8_libraries
+
+            load_mxfp6_sm120_mxfp8_libraries()
+            layer.mxfp8_backend = NATIVE_BACKEND
+            layer.mxfp6_sm120_mxfp8_weight_values = layer.weight
+            layer.mxfp6_sm120_mxfp8_weight_scales = layer.weight_scale
+
     def apply_weights(
         self,
         layer: torch.nn.Module,
@@ -107,14 +159,26 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         if not weight.is_contiguous():
             weight = weight.contiguous()
 
-        output = vllm_flashinfer.mm_mxfp8(
-            input_mxfp8,
-            weight.t(),
-            input_scale,
-            weight_scale,
-            out_dtype=out_dtype,
-            backend="cutlass",
-        )
+        if (
+            getattr(layer, "mxfp8_backend", None) == "qwen35-08b-native"
+            and out_dtype == torch.bfloat16
+        ):
+            output = torch.ops.vllm.mxfp6_sm120_native_mxfp8_gemm(
+                input_mxfp8, weight, input_scale, weight_scale
+            )
+        else:
+            backend = getattr(layer, "mxfp8_backend", "cutlass")
+            if backend == "qwen35-08b-native":
+                # The native 0.8B path only supports BF16 output.
+                backend = "cutlass"
+            output = vllm_flashinfer.mm_mxfp8(
+                input_mxfp8,
+                weight.t(),
+                input_scale,
+                weight_scale,
+                out_dtype=out_dtype,
+                backend=backend,
+            )
 
         if bias is not None:
             output = output + bias

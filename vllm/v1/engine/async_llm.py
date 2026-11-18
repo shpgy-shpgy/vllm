@@ -4,7 +4,7 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping, Sized
 from copy import copy
 from typing import Any
 
@@ -742,6 +742,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -769,6 +770,46 @@ class AsyncLLM(EngineClient):
 
         """
         q: RequestOutputCollector | None = None
+        if self.log_requests:
+            isl = osl = -1
+            ttft = e2e = queue_time = -1.0
+            headers_text = ""
+            if isinstance(prompt, EngineCoreRequest):
+                if prompt.prompt_token_ids is not None:
+                    isl = len(prompt.prompt_token_ids)
+            elif isinstance(prompt, Mapping):
+                prompt_ids = prompt.get("prompt_token_ids")
+                if isinstance(prompt_ids, Sized):
+                    isl = len(prompt_ids)
+            if headers is not None:
+                sensitive_or_noisy = {
+                    "accept",
+                    "accept-encoding",
+                    "authorization",
+                    "connection",
+                    "content-type",
+                    "cookie",
+                    "proxy-authorization",
+                    "set-cookie",
+                    "x-api-key",
+                    "x-auth-token",
+                }
+                headers_text = "".join(
+                    f"[{key}:{value}]"
+                    for key, value in headers.items()
+                    if key.lower() not in sensitive_or_noisy
+                )
+
+            def update_logged_metrics(output: RequestOutput | None) -> None:
+                nonlocal osl, ttft, e2e, queue_time
+                if output is None or output.metrics is None:
+                    return
+                metrics = output.metrics
+                osl = metrics.num_generation_tokens
+                ttft = metrics.first_token_latency
+                e2e = metrics.last_token_ts - metrics.scheduled_ts
+                queue_time = metrics.scheduled_ts - metrics.queued_ts
+
         try:
             q = await self.add_request(
                 request_id,
@@ -798,6 +839,8 @@ class AsyncLLM(EngineClient):
                 # own request cleanup based on finished.
                 assert isinstance(out, RequestOutput)
                 finished = out.finished
+                if self.log_requests and finished:
+                    update_logged_metrics(out)
                 if out is not STREAM_FINISHED:
                     yield out
 
@@ -851,7 +894,21 @@ class AsyncLLM(EngineClient):
             raise EngineGenerateError() from e
         finally:
             if q is not None:
+                if self.log_requests and isinstance(q.output, RequestOutput):
+                    update_logged_metrics(q.output)
                 q.close()
+            if self.log_requests:
+                logger.warning(
+                    "metrics %s[ISL:%d][OSL:%d][TTFT:%.2f][E2E:%.2f]"
+                    "[QUEUE_TIME:%.2f][req_id:%s]",
+                    headers_text,
+                    isl,
+                    osl,
+                    ttft * 1000,
+                    e2e * 1000,
+                    queue_time * 1000,
+                    request_id,
+                )
 
     def _run_output_handler(self):
         """Background loop: pulls from EngineCore and pushes to AsyncStreams."""

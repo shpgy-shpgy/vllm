@@ -65,6 +65,37 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
+@pytest.mark.parametrize(
+    "cache_mode,replayssm,supported",
+    [("none", False, True), ("align", False, False)],
+)
+def test_ple_draft_decode_reuses_live_state_indices(cache_mode, replayssm, supported):
+    config = VllmConfig()
+    config.cache_config.mamba_cache_mode = cache_mode
+    config.cache_config.use_replayssm = replayssm
+    builder = PleShortConvAttentionMetadataBuilder(
+        MambaSpec(block_size=16, shapes=((16, 64),), dtypes=(torch.float32,)),
+        ["ple"],
+        config,
+        torch.device("cpu"),
+    )
+    assert builder.supports_draft_decode_metadata_update is supported
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[33, 40], query_lens=[1, 1]), 16, torch.device("cpu")
+    )
+    common.is_prefilling = torch.tensor([False, False])
+    metadata = builder.build(0, common)
+    if supported:
+        common.block_table_tensor[:, 0].add_(1)
+        builder.update_draft_decode_metadata(metadata)
+        torch.testing.assert_close(
+            metadata.state_indices_tensor, common.block_table_tensor[:, 0]
+        )
+    else:
+        with pytest.raises(NotImplementedError):
+            builder.update_draft_decode_metadata(metadata)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("full_graph", [False, True])
 @pytest.mark.parametrize(

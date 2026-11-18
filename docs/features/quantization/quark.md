@@ -1,5 +1,42 @@
 # AMD Quark
 
+## MXFP6 inference on SM120
+
+Quark checkpoints with static E3M2 MXFP6 weights and dynamic per-32 E4M3
+MXFP8 activations can use the optional `mxfp6-sm120` native W6A8 backend on
+NVIDIA SM120. Install a compatible `mxfp6-sm120` wheel in the vLLM environment.
+The backend requires FP16 or BF16 activations, an output size divisible by 8,
+and an input size divisible by 32. Input sizes that are not divisible by 128
+are padded internally. Other formats and unsupported shapes use the usual
+kernel selection and emulation paths.
+
+Native selection currently requires the V2 model runner and excludes speculative
+decoding and microbatching.
+Set `VLLM_DISABLED_KERNELS=Sm120Mxfp6LinearKernel` to disable the backend, or
+set `VLLM_MXFP8_FUSED_PADDING=0` to disable its fused activation quantization
+and scale padding. Set `VLLM_MXFP8_FUSED_SILU=0` to disable the compiled
+SiLU-and-quantization fusion. Both default to enabled for eligible BF16 batches.
+
+The same package provides a grouped MoE path for this quantization format.
+It supports SiLU experts without biases or activation clamping, with hidden
+and per-partition intermediate sizes divisible by 128. It currently requires
+the V2 runner and does not support expert parallelism, data parallelism, LoRA,
+speculative decoding, or microbatching. Unsupported MXFP6/MXFP8 MoE formats
+do not have an emulation backend and raise an error.
+
+For eligible MXFP6 and MXFP8 linear layers on SM120,
+`--linear-backend mxfp6_sm120` explicitly selects the optional native
+backends. The MXFP8 backend uses FlashInfer B12x for small batches, requires
+the V2 runner, a single-rank dense model, and N and K divisible by 128; it
+excludes speculative decoding and microbatching. Its native GEMM produces
+BF16 before converting to the requested output dtype. Performance varies with
+layer and batch size.
+Set `VLLM_MXFP8_SM120_PREQUANT_GEMM=1` to opt in to prequantization and
+stream-local GEMM workspaces for batches of at least 17 tokens. This requires
+a native library built for the serving PyTorch ABI with the workspace and PDL
+GEMM operator schemas; older builds retain `gemm_from_float`. Capture streams
+are warmed before CUDA Graph capture.
+
 Quantization can effectively reduce memory and bandwidth usage, accelerate computation and improve
 throughput while with minimal accuracy loss. vLLM can leverage [Quark](https://quark.docs.amd.com/latest/),
 the flexible and powerful quantization toolkit, to produce performant quantized models to run on AMD GPUs. Quark has specialized support for quantizing large language models with weight,

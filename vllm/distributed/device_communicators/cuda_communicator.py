@@ -58,7 +58,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
-            use_flashinfer_allreduce = False
+            flashinfer_allreduce_mode = False
             use_flashinfer_pcie_ipc_allreduce = False
             use_aiter_allreduce = False
         else:
@@ -66,10 +66,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
             use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
             use_torch_symm_mem = envs.VLLM_ALLREDUCE_USE_SYMM_MEM
-            # FlashInfer all-reduce does not provide a fixed reduction order.
-            use_flashinfer_allreduce = (
-                envs.VLLM_ALLREDUCE_USE_FLASHINFER and not envs.VLLM_BATCH_INVARIANT
-            )
+            flashinfer_allreduce_mode = envs.VLLM_ALLREDUCE_USE_FLASHINFER
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
@@ -83,7 +80,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.use_custom_allreduce = use_custom_allreduce
         self.use_torch_symm_mem = use_torch_symm_mem
-        self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
         self.use_aiter_allreduce = use_aiter_allreduce
 
@@ -93,6 +89,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
         from vllm.distributed.device_communicators.flashinfer_all_reduce import (
             FlashInferAllReduce,
+            should_auto_enable_flashinfer_allreduce,
         )
         from vllm.distributed.device_communicators.flashinfer_pcie_ipc_all_reduce import (  # noqa: E501
             FlashInferPcieIpcAllReduce,
@@ -102,6 +99,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             QuickAllReduce,
         )
         from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+
+        self.use_flashinfer_allreduce = (
+            should_auto_enable_flashinfer_allreduce(self.world_size, self.device)
+            if flashinfer_allreduce_mode is None
+            else flashinfer_allreduce_mode
+        ) and not envs.VLLM_BATCH_INVARIANT
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:

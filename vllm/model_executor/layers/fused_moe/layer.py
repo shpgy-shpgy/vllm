@@ -445,7 +445,14 @@ def FusedMoEFactory(
     )
 
     if runner_cls is None:
-        runner_cls = MoERunner
+        if getattr(routed_experts.quant_method, "use_mxfp6_sm120_moe", False):
+            from vllm.model_executor.layers.fused_moe.experts.mxfp6_sm120_moe import (
+                Mxfp6Sm120MoERunner,
+            )
+
+            runner_cls = Mxfp6Sm120MoERunner
+        else:
+            runner_cls = MoERunner
 
     runner = runner_cls(
         layer_name=layer_name,

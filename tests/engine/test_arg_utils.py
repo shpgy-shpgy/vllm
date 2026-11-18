@@ -672,6 +672,22 @@ def test_prefix_cache_default():
 
 
 @pytest.mark.parametrize(
+    ("model", "override", "expected"),
+    [
+        ("Qwen/Qwen3.5-0.8B", None, False),
+        ("Qwen/Qwen3.5-0.8B", True, True),
+        ("Qwen/Qwen3.5-0.8B", False, False),
+        ("Qwen/Qwen3-0.6B", None, True),
+    ],
+)
+def test_hybrid_prefix_cache_default_and_explicit_override(model, override, expected):
+    model_config = ModelConfig(model=model, max_model_len=64)
+    args = EngineArgs(enable_prefix_caching=override)
+    args._set_default_chunked_prefill_and_prefix_caching_args(model_config)
+    assert args.enable_prefix_caching is expected
+
+
+@pytest.mark.parametrize(
     ("arg", "expected", "option"),
     [
         (None, None, "mm-processor-kwargs"),

@@ -860,6 +860,9 @@ class InputBatch:
             copy_slice(self.top_p_cpu_tensor, self.top_p, num_reqs)
         if not self.no_top_k:
             copy_slice(self.top_k_cpu_tensor, self.top_k, num_reqs)
+            top_k_max = int(self.top_k_cpu[:num_reqs].max()) if num_reqs else None
+        else:
+            top_k_max = None
 
         if not self.no_penalties:
             # Since syncing these tensors is expensive only copy them
@@ -951,6 +954,8 @@ class InputBatch:
             bad_words_token_ids=self.bad_words_token_ids,
             logitsprocs=self.logitsprocs,
             thinking_budget_state_holder=self.thinking_budget_state_holder,
+            top_k_max=top_k_max,
+            presence_penalties_only=self.presence_penalties_only,
         )
 
     def get_pooling_params(self) -> list[PoolingParams]:
@@ -1126,6 +1131,14 @@ class InputBatch:
             len(self.presence_penalties_reqs) == 0
             and len(self.frequency_penalties_reqs) == 0
             and len(self.repetition_penalties_reqs) == 0
+        )
+
+    @property
+    def presence_penalties_only(self) -> bool:
+        return (
+            bool(self.presence_penalties_reqs)
+            and not self.frequency_penalties_reqs
+            and not self.repetition_penalties_reqs
         )
 
     @property

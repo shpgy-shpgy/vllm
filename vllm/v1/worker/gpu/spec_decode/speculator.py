@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.eplb.eplb_state import EplbState
@@ -231,6 +232,20 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        if (
+            (
+                envs.VLLM_HYBRID_NVFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP8_LM_HEAD
+            )
+            and hasattr(self.model, "get_top_tokens")
+            and not self.use_local_argmax_reduction
+            and self.speculative_config.draft_sample_method == "greedy"
+            and not self.speculative_config.use_heterogeneous_vocab
+            and not self.use_acceptance_estimator
+        ):
+            self.use_local_argmax_reduction = True
+            logger.info("Hybrid lm-head enabled local argmax for greedy draft tokens")
         self._validate_local_argmax_reduction()
 
         all_attn_layers = get_layers_from_vllm_config(

@@ -105,6 +105,7 @@ from vllm.model_executor.kernels.linear.mxfp6.emulation import (
     EmulationMxfp6LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6.humming import HummingMxFp6LinearKernel
+from vllm.model_executor.kernels.linear.mxfp6.sm120 import Sm120Mxfp6LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
@@ -128,6 +129,9 @@ from vllm.model_executor.kernels.linear.mxfp8.humming import (
 )
 from vllm.model_executor.kernels.linear.mxfp8.marlin import (
     MarlinMxfp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120 import (
+    Mxfp6Sm120Mxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.pytorch import (
     TorchMxFp8LinearKernel,
@@ -292,6 +296,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type]] = {
         B12xNvFp4W4A16LinearKernel,
         B12xTensorFP8ScaledMMLinearKernel,
     },
+    "mxfp6_sm120": {Sm120Mxfp6LinearKernel, Mxfp6Sm120Mxfp8LinearKernel},
     "cutlass": {
         CutlassInt8ScaledMMLinearKernel,
         CutlassFP8ScaledMMLinearKernel,
@@ -571,6 +576,7 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         FlashInferCutlassMxfp8LinearKernel,
         MarlinMxfp8LinearKernel,
         B12xMxfp8LinearKernel,
+        Mxfp6Sm120Mxfp8LinearKernel,
         EmulationMxfp8LinearKernel,
         HummingMxfp8LinearKernel,
         FlashInferTrtllmMxfp8LinearKernel,
@@ -614,6 +620,7 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
 
 _POSSIBLE_MXFP6_KERNELS: dict[PlatformEnum, list[type[MxFp6LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        Sm120Mxfp6LinearKernel,
         HummingMxFp6LinearKernel,
         EmulationMxfp6LinearKernel,
     ],
@@ -1100,12 +1107,18 @@ def init_mxfp4_linear_kernel(
 def init_mxfp6_linear_kernel(
     weight_quant_key: QuantKey,
     activation_quant_key: QuantKey | None = None,
+    weight_shape: tuple[int, int] | None = None,
+    params_dtype: torch.dtype | None = None,
+    native_sm120_allowed: bool = False,
 ) -> MxFp6LinearKernel:
     """Select and instantiate the best MXFP6 linear kernel for the
     current platform."""
     config = MxFp6LinearLayerConfig(
         weight_quant_key=weight_quant_key,
         activation_quant_key=activation_quant_key,
+        weight_shape=weight_shape,
+        params_dtype=params_dtype,
+        native_sm120_allowed=native_sm120_allowed,
     )
 
     linear_backend = _get_linear_backend(quantization="mxfp6")
@@ -1409,6 +1422,7 @@ __all__ = [
     "init_mxfp8_linear_kernel",
     "Mxfp8LinearKernel",
     "Mxfp8LinearLayerConfig",
+    "Mxfp6Sm120Mxfp8LinearKernel",
     "B12xMxfp8LinearKernel",
     "B12xMxFp4LinearKernel",
     "B12xNvFp4LinearKernel",

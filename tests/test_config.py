@@ -1056,11 +1056,11 @@ def test_dflash_candidate_draft_forces_v2_model_runner(architecture):
 @pytest.mark.parametrize(
     ("use_v2_model_runner", "expected_capture_sizes"),
     [
-        (False, [4, 8, 12, 16]),
+        (False, list(range(1, 17))),
         (True, list(range(1, 17))),
     ],
 )
-def test_resolve_cudagraph_mode_adjusts_spec_decode_sizes_only_for_v1(
+def test_resolve_cudagraph_mode_preserves_mixed_spec_decode_sizes(
     use_v2_model_runner,
     expected_capture_sizes,
 ):

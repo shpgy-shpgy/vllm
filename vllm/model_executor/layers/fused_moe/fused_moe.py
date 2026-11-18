@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.utils import (
     resolve_moe_use_td,
     warn_if_moe_use_td_ineffective,
 )
+from vllm.model_executor.layers.quantization.utils.fp8_utils_moe_fused import (
+    silu_mul_per_token_group_quant_fp8_rowmajor,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils.allocation import set_triton_allocator
@@ -39,6 +42,68 @@ from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _moe_sum_kernel(
+    input_ptr,
+    output_ptr,
+    M,
+    TOPK: tl.constexpr,
+    K,
+    stride_im,
+    stride_ik,
+    stride_ia,
+    stride_om,
+    stride_ok,
+    BLOCK_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    m_offset = pid_m
+    if m_offset >= M:
+        return
+    k_offset = pid_k * BLOCK_K
+    offs_k = k_offset + tl.arange(0, BLOCK_K)
+    accum = tl.zeros((BLOCK_K,), dtype=tl.float32)
+    for k in range(TOPK):
+        ptrs = input_ptr + m_offset * stride_im + k * stride_ik + offs_k * stride_ia
+        row = tl.load(ptrs, mask=offs_k < K, other=0.0)
+        accum += row.to(tl.float32)
+    out_ptrs = output_ptr + m_offset * stride_om + offs_k * stride_ok
+    tl.store(out_ptrs, accum, mask=offs_k < K)
+
+
+def _triton_moe_sum(input: torch.Tensor, output: torch.Tensor) -> None:
+    """Triton-based moe_sum with compile-time unrolled topk."""
+    M, topk, K = input.shape
+    if M == 0:
+        return
+    # Qwen3.5 TP2 B1 has only one 2048-wide output row. A single 2048-wide
+    # program leaves the device almost entirely idle; sixteen 128-wide programs
+    # preserve the per-element expert addition order while reducing the
+    # CUDA-Graph node from ~1.27 us to ~0.87 us on both RTX 5090 ranks.
+    is_qwen35_tp2_b1 = M == 1 and topk == 8 and K == 2048
+    BLOCK_K = 128 if is_qwen35_tp2_b1 else triton.next_power_of_2(min(K, 2048))
+    num_k_blocks = triton.cdiv(K, BLOCK_K)
+
+    if topk <= 8:
+        _moe_sum_kernel[(M, num_k_blocks)](
+            input,
+            output,
+            M,
+            topk,
+            K,
+            input.stride(0),
+            input.stride(1),
+            input.stride(2),
+            output.stride(0),
+            output.stride(1),
+            BLOCK_K=BLOCK_K,
+            num_warps=2 if is_qwen35_tp2_b1 else max(4, BLOCK_K // 256),
+        )
+    else:
+        ops.moe_sum(input, output)
 
 
 @triton.jit
@@ -1570,7 +1635,7 @@ def _prepare_expert_assignment(
     naive_block_assignment = (
         expert_map is None
         and not weights_host_resident
-        and num_tokens * top_k_num * 4 <= global_num_experts
+        and (num_tokens <= 16 or num_tokens * top_k_num * 4 <= global_num_experts)
         and not (
             (use_int8_w8a16 or use_int4_w4a16)
             and block_shape is not None
@@ -1821,17 +1886,32 @@ def fused_experts_impl(
         B_bias=w1_bias,
     )
 
-    apply_moe_activation(
-        activation_enum, intermediate_cache2, intermediate_cache1.view(-1, N)
+    use_fused_act_quant = (
+        use_fp8_w8a8
+        and current_platform.is_cuda()
+        and block_shape is not None
+        and block_shape[1] > 0
+        and block_shape[1] & (block_shape[1] - 1) == 0
+        and activation_enum == MoEActivation.SILU
+        and a2_scale is None
+        and not per_channel_quant
     )
-
-    qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
-        A=intermediate_cache2,
-        A_scale=a2_scale,
-        quant_dtype=quant_dtype,
-        per_act_token_quant=per_channel_quant,
-        block_shape=block_shape,
-    )
+    if use_fused_act_quant:
+        assert block_shape is not None
+        qintermediate_cache2, a2q_scale = silu_mul_per_token_group_quant_fp8_rowmajor(
+            intermediate_cache1.view(-1, N), group_size=block_shape[1]
+        )
+    else:
+        apply_moe_activation(
+            activation_enum, intermediate_cache2, intermediate_cache1.view(-1, N)
+        )
+        qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
+            A=intermediate_cache2,
+            A_scale=a2_scale,
+            quant_dtype=quant_dtype,
+            per_act_token_quant=per_channel_quant,
+            block_shape=block_shape,
+        )
 
     if expert_map is not None:
         intermediate_cache3.zero_()
@@ -1860,7 +1940,7 @@ def fused_experts_impl(
         B_bias=w2_bias,
     )
 
-    ops.moe_sum(
+    _triton_moe_sum(
         intermediate_cache3.view(*intermediate_cache3.size()),
         out_hidden_states,
     )

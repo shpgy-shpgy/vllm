@@ -11,12 +11,16 @@ import torch
 
 from vllm.config import (
     CompilationConfig,
+    CompilationMode,
     CUDAGraphMode,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
 )
 from vllm.distributed.device_communicators import pynccl_allocator
+from vllm.forward_context import BatchDescriptor
+from vllm.v1.attention.backend import AttentionCGSupport
+from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import cudagraph_utils as gpu_cudagraph_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -31,6 +35,77 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.cudagraph_utils import (
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+def test_v1_spec_decode_keeps_mixed_graph_sizes():
+    """Decode alignment must not increase padding for mixed batches."""
+    config = VllmConfig()
+    config.scheduler_config = SchedulerConfig.default_factory(max_num_seqs=8)
+    compilation = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_capture_sizes=[1, 2, 4, 8, 10],
+        max_cudagraph_capture_size=10,
+    )
+    compilation.set_splitting_ops_for_v1(
+        all2all_backend=config.parallel_config.all2all_backend,
+        data_parallel_size=config.parallel_config.data_parallel_size,
+    )
+    compilation.post_init_cudagraph_sizes()
+    config.compilation_config = compilation
+    mode = compilation.resolve_cudagraph_mode_and_sizes(
+        AttentionCGSupport.UNIFORM_BATCH,
+        "test",
+        uniform_decode_query_len=3,
+        use_v2_model_runner=False,
+    )
+    assert compilation.cudagraph_capture_sizes == [1, 2, 4, 8, 10]
+
+    dispatcher = CudagraphDispatcher(config)
+    dispatcher.initialize_cudagraph_keys(mode, uniform_decode_query_len=3)
+    assert dispatcher.dispatch(3, uniform_decode=True) == (
+        CUDAGraphMode.FULL,
+        BatchDescriptor(num_tokens=3, num_reqs=1, uniform=True),
+    )
+    assert dispatcher.dispatch(3, uniform_decode=False) == (
+        CUDAGraphMode.PIECEWISE,
+        BatchDescriptor(num_tokens=4, num_reqs=None, uniform=False),
+    )
+    assert dispatcher.dispatch(
+        3, uniform_decode=True, valid_modes={CUDAGraphMode.PIECEWISE}
+    ) == (
+        CUDAGraphMode.PIECEWISE,
+        BatchDescriptor(num_tokens=4, num_reqs=None, uniform=False),
+    )
+    assert dispatcher.dispatch(9, uniform_decode=True) == (
+        CUDAGraphMode.FULL,
+        BatchDescriptor(num_tokens=9, num_reqs=3, uniform=True),
+    )
+    assert dispatcher.dispatch(9, uniform_decode=False) == (
+        CUDAGraphMode.PIECEWISE,
+        BatchDescriptor(num_tokens=10, num_reqs=None, uniform=False),
+    )
+
+
+def test_v1_decode_capture_sizes_with_tensor_parallelism():
+    config = VllmConfig()
+    config.parallel_config = ParallelConfig(tensor_parallel_size=2)
+    compilation = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        cudagraph_capture_sizes=[1, 2, 4, 8, 10],
+        max_cudagraph_capture_size=10,
+    )
+    compilation.post_init_cudagraph_sizes()
+    config.compilation_config = compilation
+    dispatcher = CudagraphDispatcher(config)
+    dispatcher.initialize_cudagraph_keys(
+        CUDAGraphMode.FULL_DECODE_ONLY, uniform_decode_query_len=3
+    )
+    assert dispatcher.dispatch(3, uniform_decode=True) == (
+        CUDAGraphMode.FULL,
+        BatchDescriptor(num_tokens=3, num_reqs=1, uniform=True),
+    )
+    assert compilation.cudagraph_capture_sizes == [1, 2, 4, 8, 10]
 
 
 @pytest.fixture(autouse=True)
@@ -473,6 +548,7 @@ def test_mixed_batch_at_decode_only_token_count_still_gets_a_graph(monkeypatch):
     )
     # Guard the premise: with no such token counts this test would cover nothing.
     assert decode_only_token_counts
+    assert set(decode_only_token_counts) <= set(manager.capture_token_counts())
 
     for num_tokens in decode_only_token_counts:
         desc = manager.dispatch(
@@ -639,3 +715,28 @@ def test_divisor_query_len_dispatch_is_unchanged(
         assert desc.cg_mode == CUDAGraphMode.FULL, num_tokens
         assert desc.num_tokens == expected, num_tokens
         assert desc.num_reqs == expected // decode_query_len, num_tokens
+
+
+@pytest.mark.parametrize("hidden,threshold", [(2048, 160), (2560, 256)])
+def test_mach_graph_policy_unpads_large_tails_and_keeps_descriptor_fields(
+    hidden, threshold
+):
+    from vllm.mach.mxfp6.graph_policy import apply_descriptor
+
+    desc = BatchExecutionDescriptor(
+        CUDAGraphMode.PIECEWISE, 2048, None, num_active_loras=0, num_ubatches=2
+    )
+    assert apply_descriptor(desc, threshold, 3, hidden_size=hidden) == desc
+    unpadded = apply_descriptor(desc, threshold + 1, 3, hidden_size=hidden)
+    assert unpadded.cg_mode == CUDAGraphMode.NONE
+    assert unpadded.num_tokens == threshold + 1
+    assert unpadded.num_reqs == 3
+    assert unpadded.num_ubatches == 2
+    assert apply_descriptor(desc, 2048, 3, hidden_size=hidden) == desc
+    with pytest.raises(RuntimeError, match="PIECEWISE2048"):
+        apply_descriptor(
+            BatchExecutionDescriptor(CUDAGraphMode.NONE, 2048, 3),
+            2048,
+            3,
+            hidden_size=hidden,
+        )

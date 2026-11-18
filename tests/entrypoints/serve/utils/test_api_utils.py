@@ -159,9 +159,9 @@ async def test_with_cancellation_disconnect_skips_response_validation():
         "client": ("127.0.0.1", 1234),
         "server": ("test", 80),
     }
-    await asyncio.wait_for(app(scope, receive, send), timeout=5)
-    assert messages[0]["status"] == 200
-    assert messages[1]["body"] == b""
+    with pytest.raises(asyncio.CancelledError, match="Client disconnected"):
+        await asyncio.wait_for(app(scope, receive, send), timeout=5)
+    assert not messages
     await asyncio.wait_for(cancelled.wait(), timeout=5)
 
 

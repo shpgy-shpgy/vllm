@@ -55,7 +55,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
 )
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.sched.scheduler import Scheduler, _GDNPrefillCoalescer
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.core import EngineCore
@@ -1026,6 +1026,45 @@ def _start_decoding(scheduler, req_id: str = "run0"):
     _decode_one(scheduler, output, [req_id])
     assert len(scheduler.running) == 1
     return output
+
+
+@pytest.mark.parametrize("add_second_waiter", [False, True])
+def test_gdn_prefill_coalescing_defers_at_most_one_step(add_second_waiter):
+    scheduler = create_scheduler(max_num_seqs=16)
+    running_ids = [f"run{i}" for i in range(8)]
+    for request in create_requests(
+        num_requests=8, num_tokens=8, max_tokens=100, req_ids=running_ids
+    ):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    _decode_one(scheduler, output, running_ids)
+
+    (first,) = create_requests(num_requests=1, num_tokens=8, req_ids=["first"])
+    scheduler.add_request(first)
+    coalescer = _GDNPrefillCoalescer()
+    assert coalescer.should_defer(scheduler)
+    output = scheduler.schedule(throttle_prefills=True)
+    assert "first" not in output.num_scheduled_tokens
+    assert all(req_id in output.num_scheduled_tokens for req_id in running_ids)
+    _decode_one(scheduler, output, running_ids)
+
+    if add_second_waiter:
+        (second,) = create_requests(num_requests=1, num_tokens=8, req_ids=["second"])
+        scheduler.add_request(second)
+    assert not coalescer.should_defer(scheduler)
+    output = scheduler.schedule()
+    assert "first" in output.num_scheduled_tokens
+    if add_second_waiter:
+        assert "second" in output.num_scheduled_tokens
+
+
+def test_gdn_prefill_coalescing_does_not_delay_a_small_running_batch():
+    scheduler = create_scheduler()
+    _start_decoding(scheduler)
+    (waiting,) = create_requests(num_requests=1, num_tokens=8, req_ids=["waiting"])
+    scheduler.add_request(waiting)
+    assert not _GDNPrefillCoalescer().should_defer(scheduler)
+    assert "waiting" in scheduler.schedule().num_scheduled_tokens
 
 
 @pytest.mark.parametrize("interval", [2, 4])

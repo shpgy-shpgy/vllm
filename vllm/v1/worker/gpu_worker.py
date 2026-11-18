@@ -203,6 +203,9 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
+        from vllm.mach.mxfp6.dense_defaults import activate_dense_defaults
+
+        activate_dense_defaults(vllm_config)
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
         if self.use_v2_model_runner and not HAS_TRITON:
             raise ValueError("Model Runner V2 requires Triton.")
@@ -495,6 +498,15 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            from vllm.mach.mxfp6.mxfp8_defaults import activate as activate_mxfp8
+
+            activate_mxfp8(self)
+
+            if current_platform.is_cuda() and envs.VLLM_XID_MONITOR != "off":
+                from vllm.v1.worker.gpu_xid_monitor import start_xid_monitor
+
+                self.xid_monitor = start_xid_monitor(self.device, envs.VLLM_XID_MONITOR)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking
@@ -592,6 +604,30 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        from vllm.mach.fp8.runtime import install as install_block_fp8
+
+        if envs.VLLM_MACH_FP8_COMPILE_MODE:
+            if envs.VLLM_MACH_MXFP8_COMPILE_CHOICES:
+                raise ValueError("Block-FP8 and MXFP8 compiler recipes are exclusive")
+            from vllm.mach.fp8 import compile_choices as fp8_choices
+
+            fp8_choices.install(envs.VLLM_MACH_FP8_COMPILE_MODE)
+        if envs.VLLM_MACH_MXFP8_COMPILE_CHOICES:
+            cfg = self.vllm_config
+            if (
+                not cfg.use_v2_model_runner
+                or cfg.parallel_config.tensor_parallel_size != 1
+                or cfg.model_config.hf_text_config.hidden_size != 2560
+                or cfg.speculative_config is not None
+                or cfg.lora_config is not None
+            ):
+                raise ValueError(
+                    "Mach compile choices require 4B V2 TP1 without MTP/LoRA"
+                )
+            from vllm.mach.mxfp6 import compile_choices
+
+            compile_choices.install()
+        install_block_fp8(self)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -599,6 +635,132 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+            model = self.model_runner.get_model()
+            if envs.VLLM_MACH_MOE_PROJECTION_TUNING != "0" and not getattr(
+                model, "_mach_projection_prepared", False
+            ):
+                from vllm.mach.mxfp6.moe_projection import prepare as prepare_moe
+                from vllm.model_executor.kernels.linear.mxfp6.sm120 import (
+                    _native_problems,
+                )
+
+                problems = [
+                    (
+                        kernel.output_features,
+                        kernel.padded_input_features,
+                        weight,
+                        scale,
+                    )
+                    for kernel, weight, scale in _native_problems(model)
+                ]
+                count = prepare_moe(model, problems, self.model_config.dtype)
+                if envs.VLLM_MACH_MOE_PROJECTION_TUNING == "1" and not count:
+                    raise ValueError(
+                        "MoE projection tuning enabled but model is not eligible"
+                    )
+                model._mach_projection_prepared = bool(count)
+            if envs.VLLM_MACH_MXFP8_4B_NATIVE_POLICY:
+                from vllm.mach.mxfp6.four_b_native import (
+                    prepare_model as prepare_native,
+                )
+
+                prepare_native(model, self.vllm_config)
+            else:
+                from vllm.mach.mxfp6.native import prepare_model as prepare_native
+
+                prepare_native(model, self.vllm_config)
+            if envs.VLLM_MACH_MXFP8_2B_PDL:
+                from vllm.mach.mxfp6.two_b_pdl import prepare_model as prepare_pdl
+
+                prepare_pdl(model, self.vllm_config)
+            if envs.VLLM_MACH_MXFP8_2B_NATIVE:
+                from vllm.mach.mxfp6.two_b_native import prepare_model as prepare_2b
+
+                prepare_2b(model, self.vllm_config)
+            if envs.VLLM_MXFP6_SM120_MXFP8_DUAL:
+                from vllm.mach.mxfp6.dual import prepare_model as prepare_dual
+
+                prepare_dual(model, self.vllm_config)
+            if envs.VLLM_MACH_MXFP8_SWIGLU_QUANT:
+                from vllm.mach.mxfp6.swiglu_quant import prepare_model as prepare_swiglu
+
+                prepare_swiglu(self.model_runner.get_model(), self.vllm_config)
+            if envs.VLLM_MACH_MXFP8_NORM_QUANT:
+                from vllm.mach.mxfp6.norm_quant import prepare_model as prepare_norm
+
+                prepare_norm(self.model_runner.get_model(), self.vllm_config)
+            from vllm.mach.mxfp6.ordered_defaults import _ordered_gdn_enabled
+
+            if _ordered_gdn_enabled(self.model_runner.get_model(), self.vllm_config):
+                from vllm.mach.mxfp6.ordered_gdn import prepare as prepare_ordered_gdn
+
+                prepare_ordered_gdn(self.model_runner.get_model())
+            if envs.VLLM_MACH_FUSED_SWIGLU_QUANT != "0":
+                from vllm.mach.mxfp6.fused_mlp import prepare as prepare_fused_mlp
+
+                prepare_fused_mlp(self.model_runner.get_model())
+            if envs.VLLM_MACH_GDN_PERSISTENT or envs.VLLM_MACH_GDN_BA_OVERLAP:
+                from vllm.mach.mxfp6.gdn_decode import prepare as prepare_mach_gdn
+
+                allocated_before = torch.cuda.memory_allocated(self.device)
+                prepare_mach_gdn(self.model_runner.get_model())
+                self.model_runner.model_memory_usage += max(
+                    0, torch.cuda.memory_allocated(self.device) - allocated_before
+                )
+            if envs.VLLM_MACH_FUSED_AR_QUANT != "0":
+                from vllm.mach.mxfp6.ar_norm import prepare as prepare_fused_ar
+
+                prepare_fused_ar(self.model_runner.get_model())
+            from vllm.mach.mxfp6.mxfp8_defaults import two_b_ba_enabled
+
+            if envs.VLLM_MXFP6_SM120_BA_GEMV or two_b_ba_enabled(self.vllm_config):
+                from vllm.model_executor.layers.mamba.ops.sm120_ba import (
+                    prepare_model,
+                )
+
+                self.model_runner.model_memory_usage += prepare_model(
+                    self.model_runner.get_model(), self.vllm_config
+                )
+            if envs.VLLM_MXFP6_SM120_PROJECTION_PARALLEL:
+                from vllm.mach.mxfp6.projection_parallel import (
+                    prepare_model as prepare_parallel_projection,
+                )
+
+                prepare_parallel_projection(model, self.vllm_config)
+            if (
+                envs.VLLM_HYBRID_NVFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP8_LM_HEAD
+            ):
+                from vllm.v1.worker.gpu.hybrid_nvfp4 import prepare, prepare_draft
+
+                self.model_runner.model_memory_usage += prepare(
+                    self.model_runner, self.vllm_config
+                )
+                self.model_runner.model_memory_usage += prepare_draft(
+                    self.model_runner, self.vllm_config
+                )
+
+        from vllm.mach.mxfp6.mxfp8_defaults import activate_head
+
+        allocated_before = torch.cuda.memory_allocated(self.device)
+        activate_head(self)
+        if envs.VLLM_MACH_MXFP8_KV_SCALE_PROFILE:
+            from vllm.mach.mxfp6 import kv_scales
+
+            if not hasattr(self, kv_scales._STATE):
+                kv_scales.install_scales(self, envs.VLLM_MACH_MXFP8_KV_SCALE_PROFILE)
+        if envs.VLLM_MACH_MXFP8_FULL_HEAD:
+            from vllm.mach.mxfp6 import full_head
+
+            full_head.prepare(self)
+        if envs.VLLM_MACH_MXFP8_GREEDY_HEAD:
+            from vllm.mach.mxfp6 import greedy_head
+
+            greedy_head.prepare(self)
+        self.model_runner.model_memory_usage += max(
+            0, torch.cuda.memory_allocated(self.device) - allocated_before
+        )
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -636,6 +798,28 @@ class Worker(WorkerBase):
     def reload_weights(self, *args, **kwargs) -> None:
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.reload_weights(*args, **kwargs)
+            if envs.VLLM_MACH_GDN_PERSISTENT:
+                for layer in self.model_runner.get_model().modules():
+                    ba = getattr(layer, "_mach_gdn_ba", None)
+                    if ba is not None:
+                        ba.copy_(layer.in_proj_ba.weight.T)
+            from vllm.mach.mxfp6.mxfp8_defaults import two_b_ba_enabled
+
+            if envs.VLLM_MXFP6_SM120_BA_GEMV or two_b_ba_enabled(self.vllm_config):
+                from vllm.model_executor.layers.mamba.ops.sm120_ba import (
+                    prepare_model,
+                )
+
+                prepare_model(self.model_runner.get_model(), self.vllm_config)
+            if (
+                envs.VLLM_HYBRID_NVFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP4_LM_HEAD
+                or envs.VLLM_HYBRID_MXFP8_LM_HEAD
+            ):
+                from vllm.v1.worker.gpu.hybrid_nvfp4 import prepare, prepare_draft
+
+                prepare(self.model_runner, self.vllm_config, reload=True)
+                prepare_draft(self.model_runner, self.vllm_config, reload=True)
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -674,11 +858,14 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return reserve_mm_ipc_gpu_memory(
+            available = reserve_mm_ipc_gpu_memory(
                 kv_cache_memory_bytes,
                 self.model_config.multimodal_config,
                 getattr(self.parallel_config, "_api_process_count", 1),
             )
+            from vllm.mach.mxfp6.state_scratch import reserve_state_scratch
+
+            return reserve_state_scratch(self, available)
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
@@ -813,11 +1000,14 @@ class Worker(WorkerBase):
                     suggested_util,
                 )
 
-        return reserve_mm_ipc_gpu_memory(
+        available = reserve_mm_ipc_gpu_memory(
             int(self.available_kv_cache_memory_bytes),
             self.model_config.multimodal_config,
             getattr(self.parallel_config, "_api_process_count", 1),
         )
+        from vllm.mach.mxfp6.state_scratch import reserve_state_scratch
+
+        return reserve_state_scratch(self, available)
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -908,6 +1098,25 @@ class Worker(WorkerBase):
                 kv_cache_config,
                 kv_cache_allocation_context=mem_pool_context,
             )
+            if envs.VLLM_MACH_MXFP8_2B_GDN_MIXED and not (
+                envs.VLLM_MACH_MXFP8_2B_GDN_ORDERED
+            ):
+                raise ValueError("2B mixed GDN requires 2B ordered GDN")
+            if envs.VLLM_MACH_MXFP8_2B_GDN_ORDERED:
+                from vllm.mach.mxfp6 import two_b_ordered_gdn
+
+                with torch.inference_mode(), set_current_vllm_config(self.vllm_config):
+                    two_b_ordered_gdn.install_runtime(self)
+                    two_b_ordered_gdn.prepare_layers(self)
+                    two_b_ordered_gdn.initialize_cache(self)
+                    two_b_ordered_gdn.prepare_pools(self)
+            if envs.VLLM_MACH_MXFP8_BF16_SSM_AUDIT:
+                from vllm.mach.mxfp6 import stock_gdn
+
+                stock_gdn.install_runtime(self)
+                stock_gdn.prepare_layers(self)
+                stock_gdn.initialize_cache(self)
+                stock_gdn.prepare_pools(self)
 
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
@@ -1088,6 +1297,44 @@ class Worker(WorkerBase):
                 self.model_runner._dummy_pooler_run(hidden_states)
             else:
                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+
+        from vllm.mach.mxfp6.mxfp8_defaults import activate_graph
+
+        activate_graph(self)
+        if envs.VLLM_MACH_MXFP8_GRAPH_POLICY:
+            from vllm.mach.mxfp6 import graph_policy
+
+            graph_policy.install(self)
+        if envs.VLLM_MACH_FP8_COMPILE_MODE:
+            from vllm.mach.fp8 import compile_choices
+
+            receipt = compile_choices.verify_coverage(require_complete=False)
+            logger.info(
+                "Mach block-FP8 compiler recipes: %d constructed, %d original sites",
+                len(receipt["actual_choices"]),
+                receipt["required_bindings"],
+            )
+        if envs.VLLM_MACH_MXFP8_COMPILE_CHOICES:
+            from vllm.mach.mxfp6 import compile_choices
+
+            receipt = compile_choices.verify_coverage(require_complete=False)
+            logger.info(
+                "Mach MXFP8 compiler recipes: %d matched, %d original sites",
+                sum(receipt["semantic_hits"].values()),
+                receipt["required_bindings"],
+            )
+        if envs.VLLM_MACH_MXFP8_FULL_HEAD:
+            from vllm.mach.mxfp6 import full_head
+
+            full_head.install(self)
+        if envs.VLLM_MACH_MXFP8_GREEDY_HEAD:
+            from vllm.mach.mxfp6 import greedy_head
+
+            greedy_head.install(self)
+        if envs.VLLM_MACH_MXFP8_HEAD_AUDIT:
+            from vllm.mach.mxfp6 import head_audit
+
+            head_audit.install(self)
 
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.
@@ -1654,6 +1901,9 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        if xid_monitor := getattr(self, "xid_monitor", None):
+            xid_monitor.stop()
+
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.

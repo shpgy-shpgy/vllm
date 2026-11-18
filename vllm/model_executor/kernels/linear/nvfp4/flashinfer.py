@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -212,6 +213,11 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.nvfp4_b12x_decode = (
+            envs.VLLM_NVFP4_SM120_B12X_DECODE
+            and current_platform.is_device_capability_family(120)
+            and has_flashinfer_b12x_gemm()
+        )
         replace_parameter(
             layer,
             "weight_scale",
@@ -255,7 +261,11 @@ class FlashInferCutlassNvFp4LinearKernel(NvFp4LinearKernel):
             layer.weight_scale,
             layer.alpha,
             output_dtype,
-            backend="cutlass",
+            backend=(
+                "b12x-decode"
+                if getattr(layer, "nvfp4_b12x_decode", False)
+                else "cutlass"
+            ),
         )
 
         out = slice_nvfp4_output(out, output_size)

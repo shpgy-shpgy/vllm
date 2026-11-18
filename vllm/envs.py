@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     FORCE_COLOR: bool = False
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
-    VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_USE_FLASHINFER_SAMPLER: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = 0
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     VLLM_BATCH_INVARIANT: bool = False
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
+    VLLM_XID_MONITOR: Literal["off", "log", "fail"] = "fail"
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
     VLLM_USE_PRECOMPILED: bool = False
@@ -131,10 +132,79 @@ if TYPE_CHECKING:
     VLLM_USE_HW_AGNOSTIC: bool = False
     VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE: bool = True
     VLLM_GDN_DECODE_KERNEL: Literal["cuda", "triton"] = "cuda"
+    VLLM_GDN_PREFILL_COALESCE: bool = True
+    VLLM_GDN_MTP_RESET_POOL_CACHE: bool = True
+    VLLM_SCHED_TT_DEBUG: bool = False
+    VLLM_MXFP6_SM120_BA_GEMV: bool = False
+    VLLM_MXFP6_SM120_QWEN35_FASTPATH: bool = True
+    VLLM_QWEN3_5_FUSED_AR_NORM: bool = True
+    VLLM_QWEN3_5_FP16_SSM: bool = False
+    VLLM_MACH_DENSE_AUTO: bool = True
+    VLLM_MACH_GDN_ORDERED: bool = True
+    VLLM_MACH_MXFP8_4B_GDN_FULL: bool = False
+    VLLM_MACH_GDN_PERSISTENT: bool = False
+    VLLM_MACH_GDN_BA_OVERLAP: bool = False
+    VLLM_MACH_GDN_REQUIRE_PRECOMPILED: bool = False
+    VLLM_MACH_FUSED_GDN_QUANT: Literal["0", "1", "auto"] = "0"
+    VLLM_MACH_FUSED_SWIGLU_QUANT: Literal["0", "1", "auto"] = "0"
+    VLLM_MACH_FUSED_AR_QUANT: Literal["0", "1", "auto"] = "0"
+    VLLM_MACH_MOE_PROJECTION_TUNING: Literal["0", "1", "auto"] = "0"
+    VLLM_MACH_MXFP8_SWIGLU_QUANT: bool = False
+    VLLM_MACH_MXFP8_NORM_QUANT: bool = False
+    VLLM_MACH_MXFP8_2B_BA: bool = False
+    VLLM_MACH_MXFP8_2B_NATIVE: bool = False
+    VLLM_MACH_MXFP8_2B_PDL: bool = False
+    VLLM_MACH_MXFP8_FULL_HEAD: bool = False
+    VLLM_MACH_MXFP8_GREEDY_HEAD: bool = False
+    VLLM_MACH_MXFP8_BF16_SSM_AUDIT: bool = False
+    VLLM_MACH_MXFP8_HEAD_AUDIT: bool = False
+    VLLM_MACH_MXFP8_GRAPH_POLICY: bool = False
+    VLLM_MACH_MXFP8_KV_SCALE_PROFILE: str = ""
+    VLLM_MACH_MXFP8_4B_NATIVE_POLICY: str = ""
+    VLLM_MACH_MXFP8_DUAL_POLICY: str = "shpgy"
+    VLLM_MACH_MXFP8_2B_GDN_ORDERED: bool = False
+    VLLM_MACH_MXFP8_2B_GDN_MIXED: bool = False
+    VLLM_MACH_FP8_N64: bool = False
+    VLLM_MACH_FP8_ORDERED: bool = False
+    VLLM_MACH_FP8_SILU: bool = False
+    VLLM_MACH_FP8_FA2: bool = False
+    VLLM_MACH_FP8_COMPILE_MODE: str = ""
+    VLLM_MACH_MXFP8_COMPILE_CHOICES: bool = False
+    VLLM_MXFP6_SM120_MXFP8_NATIVE: bool = True
+    VLLM_MXFP6_SM120_MXFP8_DUAL: bool = False
+    VLLM_MXFP6_SM120_PROJECTION_PARALLEL: bool = False
+    VLLM_SM120_LOSSLESS_PREFILL: bool = False
+    VLLM_SM120_LOSSLESS_PREFILL_VERIFY: bool = False
+    VLLM_SM120_LOSSLESS_PREFILL_GRAPH: bool = False
+    VLLM_SM120_OWNER_PREFILL: bool = False
+    VLLM_SM120_OWNER_MLP_LAYERS: str = str(list(range(0, 64, 2)))
+    VLLM_SM120_OWNER_VERIFY: int = 0
+    VLLM_SM120_OWNER_VERIFY_ONLY_RAGGED: bool = False
+    VLLM_MXFP8_SM120_PREQUANT_GEMM: bool = True
+    VLLM_HYBRID_NVFP4_LM_HEAD: bool = False
+    VLLM_HYBRID_NVFP4_LM_HEAD_CANDIDATES: int = 128
+    VLLM_HYBRID_NVFP4_LM_HEAD_USE_FLASHINFER_TOPK: bool = True
+    VLLM_HYBRID_NVFP4_LM_HEAD_CUDAGRAPH: bool = True
+    VLLM_HYBRID_NVFP4_LM_HEAD_MAX_ROWS: int = 0
+    VLLM_HYBRID_NVFP4_LM_HEAD_BACKEND: Literal["b12x", "auto"] = "b12x"
+    VLLM_HYBRID_MXFP4_LM_HEAD: bool = False
+    VLLM_HYBRID_MXFP4_LM_HEAD_CANDIDATES: int = 128
+    VLLM_HYBRID_MXFP4_LM_HEAD_MAX_ROWS: int = 0
+    VLLM_HYBRID_MXFP4_LM_HEAD_USE_FLASHINFER_TOPK: bool = True
+    VLLM_HYBRID_MXFP4_LM_HEAD_ROW_BUCKET_PAD: bool = True
+    VLLM_HYBRID_MXFP4_LM_HEAD_MIXED_BATCH_MODE: str = "all"
+    VLLM_HYBRID_MXFP8_LM_HEAD: bool = False
+    VLLM_HYBRID_MXFP8_LM_HEAD_CANDIDATES: int = 128
+    VLLM_HYBRID_MXFP8_LM_HEAD_MAX_ROWS: int = 0
+    VLLM_HYBRID_MXFP8_LM_HEAD_USE_FLASHINFER_TOPK: bool = True
+    VLLM_SMALL_BATCH_ATTN: bool = True
+    VLLM_FLASHINFER_SEPARATE_KV_HEADS: bool = True
     VLLM_DISABLE_PYNCCL: bool = False
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_MXFP8_FUSED_PADDING: bool = True
+    VLLM_MXFP8_FUSED_SILU: bool = True
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -194,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
     VLLM_B12X_MOE_FP4_FORCE_A16: bool = False
+    VLLM_NVFP4_SM120_B12X_DECODE: bool = False
     VLLM_DEEPEPLL_NVFP4_DISPATCH: bool = False
     VLLM_V1_USE_OUTLINES_CACHE: bool = False
     VLLM_TPU_USING_PATHWAYS: bool = False
@@ -275,7 +346,7 @@ if TYPE_CHECKING:
     VLLM_HAS_FLASHINFER_CUBIN: bool = False
     VLLM_ROCM_FP8_MFMA_PAGE_ATTN: bool = False
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
-    VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
+    VLLM_ALLREDUCE_USE_FLASHINFER: bool | None = None
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -396,6 +467,56 @@ def use_mega_aot_artifact():
     )
 
     return os.environ.get("VLLM_USE_MEGA_AOT_ARTIFACT", default_value) == "1"
+
+
+_mach_dense_defaults = False
+_mach_dense_fp16_defaults = False
+_mach_dense_bf16_defaults = False
+_mach_dense_bf16_gdn_defaults = False
+_mach_mxfp8_defaults: dict[str, Any] = {}
+
+
+def set_mach_mxfp8_defaults(values: dict[str, Any]) -> None:
+    """Set worker-local model defaults, with explicit environment values first."""
+    _mach_mxfp8_defaults.clear()
+    _mach_mxfp8_defaults.update(values)
+    if hasattr(__getattr__, "cache_clear"):
+        __getattr__.cache_clear()
+
+
+def mach_mxfp8_native_policy() -> str:
+    value = os.getenv(
+        "VLLM_MACH_MXFP8_4B_NATIVE_POLICY",
+        str(_mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_4B_NATIVE_POLICY", "")),
+    )
+    return "" if value == "0" else value
+
+
+def set_mach_dense_defaults(
+    enabled: bool, *, fp16: bool = False, bf16: bool = False, bf16_gdn: bool = False
+) -> None:
+    """Set process-local defaults for the model-scoped Dense bundle."""
+    global _mach_dense_defaults, _mach_dense_fp16_defaults, _mach_dense_bf16_defaults
+    global _mach_dense_bf16_gdn_defaults
+    _mach_dense_defaults = enabled
+    _mach_dense_fp16_defaults = enabled and fp16
+    _mach_dense_bf16_defaults = enabled and bf16
+    _mach_dense_bf16_gdn_defaults = enabled and bf16 and bf16_gdn
+    if hasattr(__getattr__, "cache_clear"):
+        __getattr__.cache_clear()
+
+
+def mach_dense_default() -> str:
+    return "1" if _mach_dense_defaults else "0"
+
+
+def mach_dense_gdn_default() -> str:
+    return (
+        "1"
+        if _mach_dense_defaults
+        and (not _mach_dense_bf16_defaults or _mach_dense_bf16_gdn_defaults)
+        else "0"
+    )
 
 
 def env_with_choices(
@@ -658,6 +779,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GPU_SYNC_CHECK": env_with_choices(
         "VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]
     ),
+    # Xid events are GPU-wide, including errors from other processes.
+    "VLLM_XID_MONITOR": env_with_choices(
+        "VLLM_XID_MONITOR", "fail", ["off", "log", "fail"]
+    ),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs
     "MAX_JOBS": lambda: os.getenv("MAX_JOBS", None),
@@ -881,13 +1006,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, vllm will trace function calls
     # Useful for debugging
     "VLLM_TRACE_FUNCTION": lambda: int(os.getenv("VLLM_TRACE_FUNCTION", "0")),
-    # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Enabled
-    # by default when the hardware supports it — set to 0 to opt out
-    # explicitly, which forces the PyTorch-native (Triton for bs>=8) path.
+    # Whether to use the FlashInfer top-k / top-p sampler on CUDA. Disabled by
+    # default so the compact Triton sampler can be selected; set to 1 to opt in.
     "VLLM_USE_FLASHINFER_SAMPLER": lambda: (
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
-        else True
+        else False
     ),
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
@@ -1237,6 +1361,226 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ["cuda", "triton"],
         case_sensitive=False,
     ),
+    # Coalesce single prefills for the qualified Qwen3.5 NVFP4 SM120 path.
+    "VLLM_GDN_PREFILL_COALESCE": lambda: bool(
+        int(os.getenv("VLLM_GDN_PREFILL_COALESCE", "1"))
+    ),
+    "VLLM_GDN_MTP_RESET_POOL_CACHE": lambda: bool(
+        int(os.getenv("VLLM_GDN_MTP_RESET_POOL_CACHE", "1"))
+    ),
+    "VLLM_SCHED_TT_DEBUG": lambda: bool(int(os.getenv("VLLM_SCHED_TT_DEBUG", "0"))),
+    # Opt in to the prepared Qwen3.5 small-batch BA projection on SM120.
+    "VLLM_MXFP6_SM120_BA_GEMV": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_MXFP6_SM120_BA_GEMV",
+                "1" if _mach_mxfp8_defaults.get("VLLM_MXFP6_SM120_BA_GEMV") else "0",
+            )
+        )
+    ),
+    "VLLM_MXFP6_SM120_QWEN35_FASTPATH": lambda: bool(
+        int(os.getenv("VLLM_MXFP6_SM120_QWEN35_FASTPATH", "1"))
+    ),
+    "VLLM_QWEN3_5_FUSED_AR_NORM": lambda: bool(
+        int(os.getenv("VLLM_QWEN3_5_FUSED_AR_NORM", "1"))
+    ),
+    "VLLM_QWEN3_5_FP16_SSM": lambda: os.getenv(
+        "VLLM_QWEN3_5_FP16_SSM", "1" if _mach_dense_fp16_defaults else "0"
+    )
+    == "1",
+    "VLLM_MACH_DENSE_AUTO": lambda: os.getenv("VLLM_MACH_DENSE_AUTO", "1") == "1",
+    "VLLM_MACH_GDN_ORDERED": lambda: os.getenv("VLLM_MACH_GDN_ORDERED", "1") == "1",
+    "VLLM_MACH_MXFP8_4B_GDN_FULL": lambda: os.getenv("VLLM_MACH_MXFP8_4B_GDN_FULL", "0")
+    == "1",
+    "VLLM_MACH_GDN_PERSISTENT": lambda: os.getenv(
+        "VLLM_MACH_GDN_PERSISTENT", mach_dense_gdn_default()
+    )
+    == "1",
+    "VLLM_MACH_GDN_BA_OVERLAP": lambda: os.getenv(
+        "VLLM_MACH_GDN_BA_OVERLAP", mach_dense_gdn_default()
+    )
+    == "1",
+    "VLLM_MACH_GDN_REQUIRE_PRECOMPILED": lambda: (
+        os.getenv("VLLM_MACH_GDN_REQUIRE_PRECOMPILED", "0") == "1"
+    ),
+    "VLLM_MACH_FUSED_GDN_QUANT": lambda: env_with_choices(
+        "VLLM_MACH_FUSED_GDN_QUANT", mach_dense_gdn_default(), ["0", "1", "auto"]
+    )(),
+    "VLLM_MACH_FUSED_SWIGLU_QUANT": lambda: env_with_choices(
+        "VLLM_MACH_FUSED_SWIGLU_QUANT", mach_dense_default(), ["0", "1", "auto"]
+    )(),
+    "VLLM_MACH_FUSED_AR_QUANT": lambda: env_with_choices(
+        "VLLM_MACH_FUSED_AR_QUANT", mach_dense_default(), ["0", "1", "auto"]
+    )(),
+    "VLLM_MACH_MOE_PROJECTION_TUNING": env_with_choices(
+        "VLLM_MACH_MOE_PROJECTION_TUNING", "0", ["0", "1", "auto"]
+    ),
+    "VLLM_MACH_MXFP8_SWIGLU_QUANT": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_SWIGLU_QUANT",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_SWIGLU_QUANT") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_NORM_QUANT": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_NORM_QUANT",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_NORM_QUANT") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_2B_BA": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_2B_BA",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_2B_BA") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_2B_NATIVE": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_2B_NATIVE",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_2B_NATIVE") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_2B_PDL": lambda: os.getenv("VLLM_MACH_MXFP8_2B_PDL", "0") == "1",
+    "VLLM_MACH_MXFP8_FULL_HEAD": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_FULL_HEAD",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_FULL_HEAD") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_GREEDY_HEAD": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_GREEDY_HEAD",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_GREEDY_HEAD") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_BF16_SSM_AUDIT": lambda: (
+        os.getenv("VLLM_MACH_MXFP8_BF16_SSM_AUDIT", "0") == "1"
+    ),
+    "VLLM_MACH_MXFP8_HEAD_AUDIT": lambda: os.getenv("VLLM_MACH_MXFP8_HEAD_AUDIT", "0")
+    == "1",
+    "VLLM_MACH_MXFP8_GRAPH_POLICY": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_GRAPH_POLICY",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_GRAPH_POLICY") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_KV_SCALE_PROFILE": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_KV_SCALE_PROFILE", ""
+    ),
+    "VLLM_MACH_MXFP8_4B_NATIVE_POLICY": mach_mxfp8_native_policy,
+    "VLLM_MACH_MXFP8_DUAL_POLICY": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_DUAL_POLICY",
+        str(_mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_DUAL_POLICY", "shpgy")),
+    ),
+    "VLLM_MACH_MXFP8_2B_GDN_ORDERED": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_2B_GDN_ORDERED",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_2B_GDN_ORDERED") else "0",
+    )
+    == "1",
+    "VLLM_MACH_MXFP8_2B_GDN_MIXED": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_2B_GDN_MIXED",
+        "1" if _mach_mxfp8_defaults.get("VLLM_MACH_MXFP8_2B_GDN_MIXED") else "0",
+    )
+    == "1",
+    "VLLM_MACH_FP8_N64": lambda: os.getenv("VLLM_MACH_FP8_N64", "0") == "1",
+    "VLLM_MACH_FP8_ORDERED": lambda: os.getenv("VLLM_MACH_FP8_ORDERED", "0") == "1",
+    "VLLM_MACH_FP8_SILU": lambda: os.getenv("VLLM_MACH_FP8_SILU", "0") == "1",
+    "VLLM_MACH_FP8_FA2": lambda: os.getenv("VLLM_MACH_FP8_FA2", "0") == "1",
+    "VLLM_MACH_FP8_COMPILE_MODE": lambda: os.getenv("VLLM_MACH_FP8_COMPILE_MODE", ""),
+    "VLLM_MACH_MXFP8_COMPILE_CHOICES": lambda: os.getenv(
+        "VLLM_MACH_MXFP8_COMPILE_CHOICES", "0"
+    )
+    == "1",
+    "VLLM_MXFP6_SM120_MXFP8_NATIVE": lambda: os.getenv(
+        "VLLM_MXFP6_SM120_MXFP8_NATIVE", "1"
+    )
+    == "1",
+    "VLLM_MXFP6_SM120_MXFP8_DUAL": lambda: os.getenv("VLLM_MXFP6_SM120_MXFP8_DUAL", "0")
+    == "1",
+    "VLLM_MXFP6_SM120_PROJECTION_PARALLEL": lambda: os.getenv(
+        "VLLM_MXFP6_SM120_PROJECTION_PARALLEL",
+        "1"
+        if _mach_mxfp8_defaults.get("VLLM_MXFP6_SM120_PROJECTION_PARALLEL")
+        else "0",
+    )
+    == "1",
+    "VLLM_SM120_LOSSLESS_PREFILL": lambda: (
+        os.getenv("VLLM_SM120_LOSSLESS_PREFILL", mach_dense_default()) == "1"
+    ),
+    "VLLM_SM120_LOSSLESS_PREFILL_VERIFY": lambda: (
+        os.getenv("VLLM_SM120_LOSSLESS_PREFILL_VERIFY", "0") == "1"
+    ),
+    "VLLM_SM120_LOSSLESS_PREFILL_GRAPH": lambda: (
+        os.getenv("VLLM_SM120_LOSSLESS_PREFILL_GRAPH", "0") == "1"
+    ),
+    "VLLM_SM120_OWNER_PREFILL": lambda: (
+        os.getenv("VLLM_SM120_OWNER_PREFILL", mach_dense_default()) == "1"
+    ),
+    "VLLM_SM120_OWNER_MLP_LAYERS": lambda: os.getenv(
+        "VLLM_SM120_OWNER_MLP_LAYERS", str(list(range(0, 64, 2)))
+    ),
+    "VLLM_SM120_OWNER_VERIFY": lambda: int(os.getenv("VLLM_SM120_OWNER_VERIFY", "0")),
+    "VLLM_SM120_OWNER_VERIFY_ONLY_RAGGED": lambda: (
+        os.getenv("VLLM_SM120_OWNER_VERIFY_ONLY_RAGGED", "0") == "1"
+    ),
+    # Use SM120 prequantized GEMM with stream-local workspaces by default.
+    "VLLM_MXFP8_SM120_PREQUANT_GEMM": lambda: bool(
+        int(os.getenv("VLLM_MXFP8_SM120_PREQUANT_GEMM", "1"))
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_NVFP4_LM_HEAD", "0"))
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD_CANDIDATES": lambda: int(
+        os.getenv("VLLM_HYBRID_NVFP4_LM_HEAD_CANDIDATES", "128")
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD_USE_FLASHINFER_TOPK": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_NVFP4_LM_HEAD_USE_FLASHINFER_TOPK", "1"))
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD_CUDAGRAPH": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_NVFP4_LM_HEAD_CUDAGRAPH", "1"))
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_HYBRID_NVFP4_LM_HEAD_MAX_ROWS", "0")
+    ),
+    "VLLM_HYBRID_NVFP4_LM_HEAD_BACKEND": env_with_choices(
+        "VLLM_HYBRID_NVFP4_LM_HEAD_BACKEND", "b12x", ["auto", "b12x"]
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_MXFP4_LM_HEAD", "0"))
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD_CANDIDATES": lambda: int(
+        os.getenv("VLLM_HYBRID_MXFP4_LM_HEAD_CANDIDATES", "128")
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_HYBRID_MXFP4_LM_HEAD_MAX_ROWS", "0")
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD_USE_FLASHINFER_TOPK": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_MXFP4_LM_HEAD_USE_FLASHINFER_TOPK", "1"))
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD_ROW_BUCKET_PAD": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_MXFP4_LM_HEAD_ROW_BUCKET_PAD", "1"))
+    ),
+    "VLLM_HYBRID_MXFP4_LM_HEAD_MIXED_BATCH_MODE": lambda: os.getenv(
+        "VLLM_HYBRID_MXFP4_LM_HEAD_MIXED_BATCH_MODE", "all"
+    )
+    .strip()
+    .lower(),
+    "VLLM_HYBRID_MXFP8_LM_HEAD": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_MXFP8_LM_HEAD", "0"))
+    ),
+    "VLLM_HYBRID_MXFP8_LM_HEAD_CANDIDATES": lambda: int(
+        os.getenv("VLLM_HYBRID_MXFP8_LM_HEAD_CANDIDATES", "128")
+    ),
+    "VLLM_HYBRID_MXFP8_LM_HEAD_MAX_ROWS": lambda: int(
+        os.getenv("VLLM_HYBRID_MXFP8_LM_HEAD_MAX_ROWS", "0")
+    ),
+    "VLLM_HYBRID_MXFP8_LM_HEAD_USE_FLASHINFER_TOPK": lambda: bool(
+        int(os.getenv("VLLM_HYBRID_MXFP8_LM_HEAD_USE_FLASHINFER_TOPK", "1"))
+    ),
+    # Use the qualified SM120 single-request split-KV attention path.
+    "VLLM_SMALL_BATCH_ATTN": lambda: bool(int(os.getenv("VLLM_SMALL_BATCH_ATTN", "1"))),
+    # Separate K and V heads for the validated SM120 hybrid layout.
+    "VLLM_FLASHINFER_SEPARATE_KV_HEADS": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_SEPARATE_KV_HEADS", "1"))
+    ),
+    # Fuse MXFP8 quantization and scale padding for SM120 W6A8 decode.
+    "VLLM_MXFP8_FUSED_PADDING": lambda: bool(
+        int(os.getenv("VLLM_MXFP8_FUSED_PADDING", "1"))
+    ),
+    # Changes the compiled activation/quantization fusion graph.
+    "VLLM_MXFP8_FUSED_SILU": lambda: bool(int(os.getenv("VLLM_MXFP8_FUSED_SILU", "1"))),
     # Disable pynccl (using torch.distributed instead)
     "VLLM_DISABLE_PYNCCL": lambda: (
         os.getenv("VLLM_DISABLE_PYNCCL", "False").lower() in ("true", "1")
@@ -1677,6 +2021,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER": lambda: bool(
         int(os.getenv("VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER", "1"))
     ),
+    # Experimental shape-specific NVFP4 GEMM routing; preserves act-quant fusion.
+    "VLLM_NVFP4_SM120_B12X_DECODE": lambda: bool(
+        int(os.getenv("VLLM_NVFP4_SM120_B12X_DECODE", "0"))
+    ),
     # Force b12x FP4 MoE to use BF16 activations.
     "VLLM_B12X_MOE_FP4_FORCE_A16": lambda: bool(
         int(os.getenv("VLLM_B12X_MOE_FP4_FORCE_A16", "0"))
@@ -1958,8 +2306,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_SYMM_MEM", "1"))
     ),
     # Whether to use FlashInfer allreduce
-    "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: bool(
-        int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
+    # Unset auto-selects the validated SM120 TP2 path; 0/1 override it.
+    "VLLM_ALLREDUCE_USE_FLASHINFER": lambda: (
+        None
+        if (value := os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER")) is None
+        else bool(int(value))
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce.
     # This backend has a strict single-stream contract and is opt-in while its
@@ -2358,6 +2709,11 @@ def compile_factors() -> dict[str, object]:
     ignored_factors: set[str] = {
         "MAX_JOBS",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
+        # Runtime switches are consumed outside compiled graphs.
+        "VLLM_GDN_PREFILL_COALESCE",
+        "VLLM_SCHED_TT_DEBUG",
+        "VLLM_MXFP8_FUSED_PADDING",
+        "VLLM_SMALL_BATCH_ATTN",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
         "VLLM_RINGBUFFER_WARNING_INTERVAL",
@@ -2409,6 +2765,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        "VLLM_XID_MONITOR",
         "VLLM_IMAGE_FETCH_TIMEOUT",
         "VLLM_VIDEO_FETCH_TIMEOUT",
         "VLLM_AUDIO_FETCH_TIMEOUT",

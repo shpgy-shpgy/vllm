@@ -40,7 +40,7 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
     def can_implement(cls, config: MxFp6LinearLayerConfig) -> tuple[bool, str | None]:
         try:
             quant_key_to_input_schema(config.activation_quant_key)
-        except ValueError as error:
+        except (ImportError, AttributeError, ValueError) as error:
             return False, str(error)
         return True, None
 
