@@ -175,10 +175,34 @@ def maybe_rocm_profiling_fallback(profile_result: MemoryProfilingResult) -> int 
     return torch_reserved
 
 
+def _get_cudagraph_memory_reservation(
+    cudagraph_memory_estimate: int,
+    init_free_memory: int,
+    requested_memory: int,
+) -> tuple[int, int]:
+    """Split the CUDA graph estimate across the two available memory budgets.
+
+    CUDA graphs are captured before the KV cache is allocated.  Therefore, the
+    graph pool can use memory that is free at startup but outside the
+    ``gpu_memory_utilization`` budget.  Only the part that does not fit in that
+    headroom needs to be reserved from the requested KV-cache budget.
+
+    Returns ``(requested_memory_reservation, unrequested_memory_reservation)``.
+    Keeping this calculation separate makes the accounting easy to test and
+    prevents the graph estimate from being charged twice.
+    """
+    estimate = max(cudagraph_memory_estimate, 0)
+    unrequested_memory = max(init_free_memory - requested_memory, 0)
+    from_unrequested = min(estimate, unrequested_memory)
+    from_requested = estimate - from_unrequested
+    return from_requested, from_unrequested
+
+
 if TYPE_CHECKING:
     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu_xid_monitor import XidMonitor
 
 
 class AsyncIntermediateTensors(IntermediateTensors):
@@ -234,6 +258,14 @@ class Worker(WorkerBase):
         )
         self._external_weight_charges = ExternalWeightCharges()
 
+        from vllm.mach.mxfp6.warmup import activate_dense_defaults
+
+        activate_dense_defaults(vllm_config)
+
+        from vllm.mach.mxfp6.upstream_runtime import before_model_load
+
+        before_model_load(self)
+
         # configure float32 matmul precision according to vLLM env.
         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
         torch.set_float32_matmul_precision(precision)
@@ -269,6 +301,7 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+        self.xid_monitor: XidMonitor | None = None
 
     @property
     def sleep_mode_backend(self) -> "SleepModeBackend":
@@ -447,6 +480,22 @@ class Worker(WorkerBase):
         finally:
             torch._C._accelerator_setAllocatorSettings(original_settings)
 
+    def _warmup_v2_tp_gather(self) -> None:
+        if (
+            not self.vllm_config.use_v2_model_runner
+            or self.model_config.runner_type != "generate"
+            or self.parallel_config.tensor_parallel_size == 1
+            or not get_pp_group().is_last_rank
+        ):
+            return
+
+        # V2 vocab-parallel sampling uses NCCL gather. ProcessGroupNCCL
+        # initializes its P2P channels lazily on the first gather, so warm them
+        # before the memory snapshot accounts for persistent non-Torch memory.
+        local_pair = torch.empty((1, 2), dtype=torch.float64, device=self.device)
+        get_tp_group().gather(local_pair, dst=0, dim=-1)
+        torch.accelerator.synchronize()
+
     @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
@@ -497,7 +546,16 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            if current_platform.is_cuda() and envs.VLLM_XID_MONITOR != "off":
+                from vllm.v1.worker.gpu_xid_monitor import start_xid_monitor
+
+                self.xid_monitor = start_xid_monitor(self.device, envs.VLLM_XID_MONITOR)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
+
+            from vllm.mach.mxfp6.auto_defaults import activate
+
+            activate(self)
 
             # Initialize the distributed environment BEFORE taking
             # memory snapshot
@@ -512,6 +570,7 @@ class Worker(WorkerBase):
             )
 
             warn_if_flashinfer_kernels_missing()
+            self._warmup_v2_tp_gather()
 
             # Set random seed.
             set_random_seed(self.model_config.seed)
@@ -593,6 +652,9 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        from vllm.mach.fp8.runtime import install as install_block_fp8
+
+        install_block_fp8(self)
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -685,6 +747,17 @@ class Worker(WorkerBase):
         """
         maybe_apply_startup_plan(self)
 
+        from vllm.mach.mxfp6.warmup import prepare_model
+
+        prepare_model(self.get_model(), self.vllm_config)
+
+        from vllm.mach.mxfp6.upstream_runtime import (
+            before_profile,
+            reserve_state_scratch,
+        )
+
+        before_profile(self)
+
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
             # max_num_batched_tokens
@@ -707,7 +780,7 @@ class Worker(WorkerBase):
             )
             logger.info(msg)
             return reserve_mm_ipc_gpu_memory(
-                kv_cache_memory_bytes,
+                reserve_state_scratch(self, kv_cache_memory_bytes),
                 self.model_config.multimodal_config,
                 getattr(self.parallel_config, "_api_process_count", 1),
             )
@@ -747,6 +820,25 @@ class Worker(WorkerBase):
             cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory
+        unrequested_memory = max(init_free_memory - self.requested_memory, 0)
+
+        # Respect the opt-in flag as originally designed.  When enabled, use
+        # the free memory outside the requested gpu_memory_utilization budget
+        # for the graph pool first.  Charging the full estimate to the
+        # requested budget unnecessarily shrinks the KV cache and can push
+        # larger batches over a cache-capacity cliff.
+        cudagraph_memory_estimate_applied = 0
+        cudagraph_memory_estimate_from_unrequested = 0
+        if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+            (
+                cudagraph_memory_estimate_applied,
+                cudagraph_memory_estimate_from_unrequested,
+            ) = _get_cudagraph_memory_reservation(
+                cudagraph_memory_estimate,
+                init_free_memory,
+                self.requested_memory,
+            )
+
         free_gpu_memory = profile_result.after_profile.free_memory
         rocm_fallback = maybe_rocm_profiling_fallback(profile_result)
         if rocm_fallback is None:
@@ -779,7 +871,6 @@ class Worker(WorkerBase):
             - cudagraph_memory_estimate
         )
 
-        unrequested_memory = self.init_snapshot.free_memory - self.requested_memory
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
             format_gib(self.init_snapshot.free_memory),
@@ -800,42 +891,51 @@ class Worker(WorkerBase):
         if cudagraph_memory_estimate > 0:
             total_mem = self.init_snapshot.total_memory
             current_util = self.cache_config.resolved_gpu_memory_utilization
-            cg_util_delta = cudagraph_memory_estimate / total_mem
-            equiv_util = round(current_util - cg_util_delta, 4)
-            suggested_util = min(
-                round(current_util + cg_util_delta, 4),
-                1.0,
-            )
-            logger.info(
-                "CUDA graph memory profiling is enabled (default since "
-                "v0.21.0). The current --gpu-memory-utilization=%.4f is "
-                "equivalent to --gpu-memory-utilization=%.4f without "
-                "CUDA graph memory profiling. To maintain the same "
-                "effective KV cache size as before, increase "
-                "--gpu-memory-utilization to %.4f. To disable, set "
-                "VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.",
-                current_util,
-                equiv_util,
-                suggested_util,
-            )
-        elif (
-            may_capture_graphs
-            and not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
-            and not self.cache_config.enable_extensible_kv_cache
-        ):
-            # The extensible KV cache measures the capture footprint after
-            # warmup, so the disabled estimate loses nothing there.
-            logger.warning(
-                "CUDA graph memory profiling is disabled "
-                "(VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0). "
-                "Without it, CUDA graph memory is not accounted for "
-                "during KV cache allocation, which may require lowering "
-                "--gpu-memory-utilization to avoid OOM. Consider "
-                "re-enabling it (the default as of v0.21.0)."
-            )
+            if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
+                cg_util_delta = cudagraph_memory_estimate / total_mem
+                applied_util_delta = cudagraph_memory_estimate_applied / total_mem
+                equiv_util = round(current_util - applied_util_delta, 4)
+                suggested_util = min(
+                    round(current_util + cg_util_delta, 4),
+                    1.0,
+                )
+                logger.info(
+                    "CUDA graph memory profiling is enabled (default since "
+                    "v0.21.0). Estimated CUDA graph memory is %s GiB; %s GiB "
+                    "fits in memory outside the requested budget and %s GiB "
+                    "is reserved from the KV cache. The current "
+                    "--gpu-memory-utilization=%.4f is equivalent to "
+                    "--gpu-memory-utilization=%.4f without CUDA graph memory "
+                    "profiling. To maintain the same effective KV cache size "
+                    "as before, increase --gpu-memory-utilization to %.4f. "
+                    "To disable, set VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0.",
+                    format_gib(cudagraph_memory_estimate),
+                    format_gib(cudagraph_memory_estimate_from_unrequested),
+                    format_gib(cudagraph_memory_estimate_applied),
+                    current_util,
+                    equiv_util,
+                    suggested_util,
+                )
+            else:
+                cg_util_delta = cudagraph_memory_estimate / total_mem
+                suggested_util = min(
+                    round(current_util + cg_util_delta, 4),
+                    1.0,
+                )
+                logger.warning(
+                    "CUDA graph memory profiling is disabled "
+                    "(VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0). "
+                    "Without it, CUDA graph memory is not accounted for "
+                    "during KV cache allocation, which may require lowering "
+                    "--gpu-memory-utilization to avoid OOM. Consider "
+                    "re-enabling it (the default as of v0.21.0) and increasing "
+                    "--gpu-memory-utilization from %.4f to %.4f.",
+                    current_util,
+                    suggested_util,
+                )
 
         return reserve_mm_ipc_gpu_memory(
-            int(self.available_kv_cache_memory_bytes),
+            reserve_state_scratch(self, int(self.available_kv_cache_memory_bytes)),
             self.model_config.multimodal_config,
             getattr(self.parallel_config, "_api_process_count", 1),
         )
@@ -955,6 +1055,18 @@ class Worker(WorkerBase):
                     kv_cache_config, kv_cache_allocation_context=allocation_context
                 )
 
+        from vllm.mach.mxfp6.upstream_runtime import after_cache
+
+        after_cache(self)
+        if self.cache_config.enable_extensible_kv_cache:
+            # Deferred GDN scratch is persistent and reduces the blocks that
+            # startup warmup can commit alongside the profiled activation peak.
+            kv_cache = self.model_runner.extensible_kv_cache
+            assert kv_cache is not None
+            kv_cache.warmup_committable_blocks = _min_across_ranks(
+                kv_cache.committable_blocks()
+            )
+
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
         # allocator and are not discarded during sleep/wake cycles.
@@ -1007,6 +1119,10 @@ class Worker(WorkerBase):
     def extend_kv_cache(self, num_blocks: int) -> None:
         """Commit the final size of an extensible KV cache."""
         extend_kv_cache(self.model_runner, self._kv_cache_config, num_blocks)
+        if envs.VLLM_MACH_MXFP8_2B_GDN_ORDERED:
+            from vllm.mach.mxfp6 import two_b_ordered_gdn
+
+            two_b_ordered_gdn.rebind_cache(self)
         self.cache_config.num_gpu_blocks = num_blocks
         if getattr(self.model_runner, "adaptive_verification", None) is not None:
             # Capture profiled step costs with only a block or two committed,
@@ -1176,6 +1292,23 @@ class Worker(WorkerBase):
 
             maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
 
+        # Qwen3.5's long-prefill kernels have shapes that are not covered by
+        # decode graph capture. Warm them for both model-runner generations.
+        if (
+            get_pp_group().is_last_rank
+            and "Qwen3_5MoeForConditionalGeneration" in self.model_config.architectures
+        ):
+            long_prefill_tokens = min(
+                3000,
+                self.scheduler_config.max_num_batched_tokens,
+                self.model_config.max_model_len - 1,
+            )
+            self.model_runner._dummy_run(
+                num_tokens=long_prefill_tokens,
+                skip_eplb=True,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+            )
+
         if get_pp_group().is_last_rank and not self.model_runner.is_pooling_model:
             # Warm up the sampler and keep its max-batch buffers (e.g. the
             # fp32 logits copy) cached after the empty_cache() in
@@ -1208,6 +1341,10 @@ class Worker(WorkerBase):
             )
 
             trigger_inductor_lazy_init(self.device)
+
+        from vllm.mach.mxfp6.upstream_runtime import after_compile
+
+        after_compile(self)
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
@@ -1271,6 +1408,11 @@ class Worker(WorkerBase):
 
     def reset_mm_cache(self) -> None:
         self.model_runner.reset_mm_cache()
+
+    def mach_upstream_receipt(self) -> dict:
+        from vllm.mach.mxfp6.upstream_runtime import inspect
+
+        return inspect(self)
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
@@ -1442,7 +1584,13 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        context = (
+            self.profiler.annotate_context_manager("sample_tokens")
+            if self.profiler
+            else nullcontext()
+        )
+        with context:
+            return self.model_runner.sample_tokens(grammar_output)
 
     @torch.inference_mode()
     @with_gpu_sync_check
@@ -1790,6 +1938,9 @@ class Worker(WorkerBase):
             self.model_runner.reset_lora_state()
 
     def shutdown(self) -> None:
+        if xid_monitor := getattr(self, "xid_monitor", None):
+            xid_monitor.stop()
+
         gc.unfreeze()
 
         # has_kv_transfer_group can be None during interpreter shutdown.

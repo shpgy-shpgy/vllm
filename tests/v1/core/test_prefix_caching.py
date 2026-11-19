@@ -2432,6 +2432,60 @@ def _make_hybrid_kv_cache_config(
     )
 
 
+@pytest.mark.parametrize("in_flight", [0, 2])
+def test_reusable_hybrid_decode_slots_preserve_blocks_and_prefix_hits(in_flight):
+    block_size = 8
+    init_none_hash(sha256)
+    config = _make_hybrid_kv_cache_config(block_size, 64, ["full", "mamba"])
+    prompt = list(range(19))
+
+    def decode(use_plan):
+        manager = make_kv_cache_manager(
+            config,
+            max_model_len=128,
+            enable_caching=True,
+            hash_block_size=block_size,
+            retention_interval=None,
+        )
+        req = make_request("r", prompt, block_size, sha256)
+        assert manager.allocate_slots(req, len(prompt)) is not None
+        req.num_computed_tokens = len(prompt)
+        req.status = RequestStatus.RUNNING
+        req.num_in_flight_tokens = in_flight
+        reused = 0
+        states = []
+        for token in range(32):
+            manager.new_step_starts()
+            pos = req.num_computed_tokens
+            if use_plan and manager.coordinator.reusable_decode_requests([req]):
+                manager.cache_blocks(req, min(pos + 1, req.num_tokens))
+                reused += 1
+            else:
+                assert manager.allocate_slots(req, 1) is not None
+            # The output consumer can finalize a hash after allocation.
+            req.num_computed_tokens += 1
+            req.append_output_token_ids(token)
+            manager.cache_blocks(req, req.num_computed_tokens)
+            sibling = make_request(
+                "s", list(req.all_token_ids) + [42], block_size, sha256
+            )
+            states.append(
+                (
+                    manager.get_block_ids(req.request_id),
+                    manager.block_pool.get_num_free_blocks(),
+                    manager.get_computed_blocks(sibling)[1],
+                )
+            )
+        manager.free(req)
+        return states, reused, manager.block_pool.get_num_free_blocks()
+
+    expected, _, free = decode(False)
+    actual, reused, actual_free = decode(True)
+    assert 0 < reused < len(actual)
+    assert actual == expected
+    assert actual_free == free
+
+
 # Test cases covering various combinations of KV cache spec types:
 # - Varying number of groups (2, 3, or 4)
 # - 0, 1, or 2 full attention groups

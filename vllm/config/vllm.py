@@ -190,6 +190,7 @@ def enable_norm_fusion(cfg: "VllmConfig") -> bool:
         cfg.compilation_config.is_custom_op_enabled("rms_norm")
         or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
         or cfg.kernel_config.ir_op_priority.rms_norm[0] != "native"
+        or (cfg.model_config is not None and cfg.model_config.is_mxfp6_w6a8_quantized())
     )
 
 
@@ -201,7 +202,13 @@ def enable_act_fusion(cfg: "VllmConfig") -> bool:
     return (
         cfg.compilation_config.is_custom_op_enabled("silu_and_mul")
         or cfg.compilation_config.is_custom_op_enabled("quant_fp8")
-        or (cfg.model_config is not None and cfg.model_config.is_nvfp4_quantized())
+        or (
+            cfg.model_config is not None
+            and (
+                cfg.model_config.is_nvfp4_quantized()
+                or cfg.model_config.is_mxfp6_w6a8_quantized()
+            )
+        )
     )
 
 
@@ -770,6 +777,17 @@ class VllmConfig:
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
         text_config = getattr(model_config, "hf_text_config", None)
         architectures.update(getattr(text_config, "architectures", None) or ())
+        from vllm.mach.mxfp6.auto_defaults import use_sm120_qwen35_compile_path
+
+        if use_sm120_qwen35_compile_path():
+            architectures.difference_update(
+                {
+                    "Qwen3_5ForCausalLM",
+                    "Qwen3_5MoeForCausalLM",
+                    "Qwen3_5ForConditionalGeneration",
+                    "Qwen3_5MoeForConditionalGeneration",
+                }
+            )
         return bool(architectures & default_breakable_cudagraph_architectures())
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:
@@ -1694,6 +1712,10 @@ class VllmConfig:
                 "precision for chunked prefill triton kernels."
             )
 
+        from vllm.mach.mxfp6.warmup import configure_dense_defaults
+
+        configure_dense_defaults(self)
+
         if self.model_config is not None and self.model_config.enforce_eager:
             self.compilation_config.mode = CompilationMode.NONE
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
@@ -2006,6 +2028,10 @@ class VllmConfig:
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
+        from vllm.mach.mxfp6.qwen35_08b import configure as configure_qwen35_08b
+
+        configure_qwen35_08b(self)
+
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
 
@@ -3453,6 +3479,10 @@ class VllmConfig:
         compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         compilation_config.max_cudagraph_capture_size = 0
         compilation_config.cudagraph_capture_sizes = []
+
+    @property
+    def use_v2_model_runner(self) -> bool:
+        return True
 
     def _validate_model_runner(self) -> None:
         unsupported = self._get_model_runner_unsupported_features()

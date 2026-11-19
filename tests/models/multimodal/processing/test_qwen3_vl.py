@@ -50,6 +50,109 @@ def test_qwen3_video_routing_schema_adds_vllm_compatibility_kwargs(
     assert parent_supported["videos_kwargs"] == native_video_kwargs
 
 
+@pytest.mark.parametrize("disable_grouping", [False, True])
+@pytest.mark.parametrize("do_normalize", [False, True])
+@pytest.mark.parametrize("do_rescale", [False, True])
+def test_qwen35_bf16_image_patches_match_hf(disable_grouping, do_normalize, do_rescale):
+    """Early casting preserves the final BF16 patches and image ordering."""
+    import torch
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+        Qwen2VLImageProcessor,
+    )
+
+    from vllm.transformers_utils.processors.qwen3_5 import Qwen3_5Bf16ImageProcessor
+
+    if not hasattr(Qwen2VLImageProcessor, "patchify"):
+        pytest.skip("Requires the Transformers torchvision patchify API")
+
+    kwargs = dict(
+        patch_size=16,
+        temporal_patch_size=2,
+        merge_size=2,
+        size={"shortest_edge": 65536, "longest_edge": 1048576},
+    )
+    reference = Qwen2VLImageProcessor(**kwargs)
+    candidate = Qwen3_5Bf16ImageProcessor(**kwargs)
+    rng = np.random.default_rng(0)
+    images = [
+        rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        for h, w in [(173, 291), (801, 643), (173, 291)]
+    ]
+    call_kwargs = dict(
+        images=images,
+        return_tensors="pt",
+        disable_grouping=disable_grouping,
+        do_normalize=do_normalize,
+        do_rescale=do_rescale,
+    )
+    expected = reference(**call_kwargs)
+    actual = candidate(**call_kwargs)
+    expected_pixels = expected["pixel_values"]
+    if expected_pixels.is_floating_point():
+        expected_pixels = expected_pixels.to(torch.bfloat16)
+    assert actual["pixel_values"].dtype == expected_pixels.dtype
+    assert torch.equal(actual["pixel_values"], expected_pixels)
+    assert torch.equal(actual["image_grid_thw"], expected["image_grid_thw"])
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"do_normalize": False, "do_rescale": False},
+        {"image_mean": [0.2, 0.3, 0.4]},
+        {"rescale_factor": 0.01},
+    ],
+)
+@pytest.mark.parametrize("disable_grouping", [False, True])
+def test_qwen35_device_normalization_matches_hf(override, disable_grouping):
+    """Raw patches round exactly like HF; request overrides stay pre-normalized."""
+    import torch
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+        Qwen2VLImageProcessor,
+    )
+
+    from vllm.transformers_utils.processors.qwen3_5 import (
+        Qwen3_5DeviceImageProcessor,
+        normalization_lut,
+        normalization_signature,
+    )
+
+    if not hasattr(Qwen2VLImageProcessor, "patchify"):
+        pytest.skip("Requires the Transformers torchvision patchify API")
+    reference = Qwen2VLImageProcessor(
+        patch_size=16,
+        temporal_patch_size=2,
+        merge_size=2,
+        size={"shortest_edge": 1024, "longest_edge": 65536},
+    )
+    candidate = Qwen3_5DeviceImageProcessor(**reference.to_dict())
+    candidate._device_normalization = normalization_signature(reference)
+    rng = np.random.default_rng(42)
+    images = [
+        rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        for h, w in [(97, 131), (151, 121), (97, 131)]
+    ]
+    kwargs = dict(
+        images=images,
+        return_tensors="pt",
+        disable_grouping=disable_grouping,
+        **override,
+    )
+    expected = reference(**kwargs)
+    actual = candidate(**kwargs)
+    pixels = actual["pixel_values"]
+    if not override:
+        assert pixels.dtype == torch.uint8
+        lut = normalization_lut(reference)
+        channels = (torch.arange(pixels.shape[1]) // (pixels.shape[1] // 3)) % 3
+        pixels = lut[channels[None, :], pixels.long()]
+    else:
+        assert pixels.dtype == torch.bfloat16
+    assert torch.equal(pixels, expected["pixel_values"].to(torch.bfloat16))
+    assert torch.equal(actual["image_grid_thw"], expected["image_grid_thw"])
+
+
 def _build_video_mm_data(
     num_frames: int,
     width: int = 128,

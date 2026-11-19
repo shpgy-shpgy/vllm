@@ -67,6 +67,16 @@ def share_target_lm_head(
     if quantization is not None:
         head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
+        if draft_lm_head is not head:
+            from vllm.model_executor.layers.hybrid_mxfp4_lm_head import (
+                release_hybrid_mxfp4_lm_head,
+            )
+            from vllm.model_executor.layers.hybrid_mxfp8_lm_head import (
+                release_hybrid_mxfp8_lm_head,
+            )
+
+            release_hybrid_mxfp4_lm_head(draft_lm_head)
+            release_hybrid_mxfp8_lm_head(draft_lm_head)
         del draft_model.lm_head
     draft_model.lm_head = head
     return head
@@ -156,6 +166,23 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
             for layer in items:
                 sh = getattr(layer, "shared_head", None)
                 if sh is not None and hasattr(sh, "head"):
+                    old_head = sh.head
+                    if old_head is not draft_head and hasattr(
+                        old_head, "_hybrid_mxfp4_lm_head_state"
+                    ):
+                        from vllm.model_executor.layers.hybrid_mxfp4_lm_head import (
+                            release_hybrid_mxfp4_lm_head,
+                        )
+
+                        release_hybrid_mxfp4_lm_head(old_head)
+                    if old_head is not draft_head and hasattr(
+                        old_head, "_hybrid_mxfp8_lm_head_state"
+                    ):
+                        from vllm.model_executor.layers.hybrid_mxfp8_lm_head import (
+                            release_hybrid_mxfp8_lm_head,
+                        )
+
+                        release_hybrid_mxfp8_lm_head(old_head)
                     del sh.head
                     sh.head = draft_head
 

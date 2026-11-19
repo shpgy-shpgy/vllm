@@ -25,6 +25,7 @@
 """Inference-only Qwen3.5 Series compatible with HuggingFace weights."""
 
 from collections.abc import Iterable
+from itertools import islice
 from typing import ClassVar
 
 import torch
@@ -36,12 +37,16 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, VllmConfig
 from vllm.distributed import (
     get_pp_group,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+    fused_allreduce_gemma_rms_norm,
+)
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm as Qwen3_5RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -60,6 +65,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
@@ -106,9 +112,64 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _use_mxfp6_ar_norm(vllm_config: VllmConfig) -> bool:
+    config = vllm_config.model_config.hf_text_config
+    parallel = vllm_config.parallel_config
+    if config.model_type == "qwen3_5_moe_text":
+        from vllm.mach.mxfp6.moe_ar_norm import use_moe_ar_norm
+
+        return use_moe_ar_norm(vllm_config)
+    return (
+        envs.VLLM_QWEN3_5_FUSED_AR_NORM
+        and (
+            envs.is_set("VLLM_QWEN3_5_FUSED_AR_NORM")
+            or envs.mach_dense_default() == "1"
+        )
+        and config.model_type == "qwen3_5_text"
+        and config.hidden_size == 5120
+        and not getattr(config, "layer_scale", False)
+        and vllm_config.model_config.dtype == torch.bfloat16
+        and parallel.tensor_parallel_size == 2
+        and parallel.pipeline_parallel_size == 1
+        and vllm_config.speculative_config is None
+        and vllm_config.lora_config is None
+        and vllm_config.compilation_config.mode == CompilationMode.NONE
+        and vllm_config.quant_config is not None
+        and vllm_config.quant_config.get_name() == "quark"
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(120)
+    )
+
+
 class Qwen3_5ProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self):
         return self.ctx.get_hf_config(Qwen3_5Config)
+
+    def get_hf_processor(self, **kwargs: object):
+        processor = super().get_hf_processor(**kwargs)
+        mm_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
+        if (
+            self.ctx.model_config.dtype == torch.bfloat16
+            and mm_kwargs.get("return_tensors", "pt") == "pt"
+        ):
+            from vllm.transformers_utils.processors.qwen3_5 import (
+                get_bf16_image_processor,
+            )
+
+            if getattr(self.ctx.model_config, "mach_qwen35_08b", False):
+                from vllm.mach.mxfp6.qwen35_08b import image_processor
+                from vllm.transformers_utils.processors.qwen3_5 import (
+                    get_device_image_processor,
+                    normalization_signature,
+                )
+
+                reference = image_processor(self.ctx.model_config)
+                if reference is not None:
+                    return get_device_image_processor(
+                        processor, normalization_signature(reference)
+                    )
+            return get_bf16_image_processor(processor)
+        return processor
 
 
 class Qwen3_5MoeProcessingInfo(Qwen3VLProcessingInfo):
@@ -135,6 +196,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         parallel_config = vllm_config.parallel_config
         quant_config = vllm_config.quant_config
 
+        self.use_fused_ar_gemma_norm = _use_mxfp6_ar_norm(vllm_config)
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
         is_moe_layer = config.model_type == "qwen3_5_moe_text"
@@ -150,7 +212,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.linear_attn",
                 gqa_interleaved_layout=False,
-                reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                reduce_results=(
+                    not self.use_attn_reduce_scatter_for_moe
+                    and not self.use_fused_ar_gemma_norm
+                ),
             )
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(
@@ -159,7 +224,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=f"{prefix}.self_attn",
-                reduce_results=not self.use_attn_reduce_scatter_for_moe,
+                reduce_results=(
+                    not self.use_attn_reduce_scatter_for_moe
+                    and not self.use_fused_ar_gemma_norm
+                ),
                 mrope_positions_factor=mrope_positions_factor(vllm_config),
             )
         else:
@@ -172,6 +240,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.mlp",
             )
+            if self.use_fused_ar_gemma_norm:
+                from vllm.mach.mxfp6.moe_ar_norm import defer_moe_allreduce
+
+                defer_moe_allreduce(self.mlp)
         elif config.model_type == "qwen3_5_text":
             self.mlp = Qwen3NextMLP(
                 hidden_size=config.hidden_size,
@@ -179,6 +251,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
+                reduce_results=not self.use_fused_ar_gemma_norm,
             )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
@@ -206,6 +279,38 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                     config.hidden_size,
                 ),
             )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        positions: torch.Tensor = None,
+        **kwargs: object,
+    ):
+        if not self.use_fused_ar_gemma_norm:
+            return super().forward(
+                hidden_states=hidden_states,
+                residual=residual,
+                positions=positions,
+                **kwargs,
+            )
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = fused_allreduce_gemma_rms_norm(
+                hidden_states, residual, self.input_layernorm
+            )
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states=hidden_states)
+        else:
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states, positions=positions
+            )
+        hidden_states, residual = fused_allreduce_gemma_rms_norm(
+            hidden_states, residual, self.post_attention_layernorm
+        )
+        return self.mlp(hidden_states), residual
 
 
 @support_torch_compile(
@@ -275,7 +380,53 @@ class Qwen3_5Model(Qwen3NextModel):
         else:
             self.norm = PPMissingLayer()
 
+        self.use_fused_ar_gemma_norm = _use_mxfp6_ar_norm(vllm_config)
+        if self.use_fused_ar_gemma_norm:
+            if config.model_type == "qwen3_5_moe_text":
+                from vllm.mach.mxfp6.moe_ar_norm import prepare_compiled_ar_norm
+
+                prepare_compiled_ar_norm(vllm_config)
+            logger.info_once("Qwen3.5 manual AllReduce/residual/RMSNorm fusion enabled")
         self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        if not self.use_fused_ar_gemma_norm:
+            return super().forward(
+                input_ids, positions, intermediate_tensors, inputs_embeds
+            )
+        if self.aux_hidden_state_layers:
+            raise ValueError("Manual AR/Norm fusion does not support auxiliary states")
+        hidden_states = (
+            inputs_embeds
+            if inputs_embeds is not None
+            else self.embed_input_ids(input_ids)
+        )
+        if envs.VLLM_SM120_OWNER_PREFILL:
+            from vllm.mach.mxfp6.sm120_owner_prefill import begin, finish, run_layer
+
+            owner_state = begin(self, hidden_states)
+            if owner_state is not None:
+                residual = None
+                for layer in islice(self.layers, self.start_layer, self.end_layer):
+                    hidden_states, residual = run_layer(
+                        owner_state, layer, hidden_states, residual, positions
+                    )
+                return finish(owner_state, hidden_states, residual, self.norm)
+        residual = None
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            hidden_states, residual = layer(
+                positions=positions, hidden_states=hidden_states, residual=residual
+            )
+        hidden_states, _ = fused_allreduce_gemma_rms_norm(
+            hidden_states, residual, self.norm
+        )
+        return hidden_states
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # FSE must match construction (Qwen3NextSparseMoeBlock): reroute the
@@ -432,6 +583,74 @@ class Qwen3_5ForCausalLMBase(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor.get_top_tokens(self.lm_head, hidden_states)
+
+    def get_topk_candidates(
+        self,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        presence_penalties: torch.Tensor | None = None,
+        output_token_ids: torch.Tensor | None = None,
+        output_token_counts: torch.Tensor | None = None,
+        presence_request_indices: torch.Tensor | None = None,
+        output_unique_token_ids: torch.Tensor | None = None,
+        num_output_unique_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.logits_processor.get_topk_candidates(
+            self.lm_head,
+            hidden_states,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            presence_penalties=presence_penalties,
+            output_token_ids=output_token_ids,
+            output_token_counts=output_token_counts,
+            presence_request_indices=presence_request_indices,
+            output_unique_token_ids=output_unique_token_ids,
+            num_output_unique_tokens=num_output_unique_tokens,
+        )
+
+    def sample_topk_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        presence_penalties: torch.Tensor | None = None,
+        output_token_ids: torch.Tensor | None = None,
+        output_token_counts: torch.Tensor | None = None,
+        presence_request_indices: torch.Tensor | None = None,
+        output_unique_token_ids: torch.Tensor | None = None,
+        num_output_unique_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.logits_processor.sample_topk_tokens(
+            self.lm_head,
+            hidden_states,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            presence_penalties=presence_penalties,
+            output_token_ids=output_token_ids,
+            output_token_counts=output_token_counts,
+            presence_request_indices=presence_request_indices,
+            output_unique_token_ids=output_unique_token_ids,
+            num_output_unique_tokens=num_output_unique_tokens,
+        )
+
+    def sample_full_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        temperature: float,
+    ) -> torch.Tensor:
+        return self.logits_processor.sample_full_tokens(
+            self.lm_head,
+            hidden_states,
+            temperature=temperature,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -598,6 +817,71 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid)
 
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.language_model.compute_logits_local(hidden_states)
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.get_top_tokens(hidden_states)
+
+    def get_topk_candidates(
+        self,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        presence_penalties: torch.Tensor | None = None,
+        output_token_ids: torch.Tensor | None = None,
+        output_token_counts: torch.Tensor | None = None,
+        presence_request_indices: torch.Tensor | None = None,
+        output_unique_token_ids: torch.Tensor | None = None,
+        num_output_unique_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_topk_candidates(
+            hidden_states,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            presence_penalties=presence_penalties,
+            output_token_ids=output_token_ids,
+            output_token_counts=output_token_counts,
+            presence_request_indices=presence_request_indices,
+            output_unique_token_ids=output_unique_token_ids,
+            num_output_unique_tokens=num_output_unique_tokens,
+        )
+
+    def sample_topk_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        presence_penalties: torch.Tensor | None = None,
+        output_token_ids: torch.Tensor | None = None,
+        output_token_counts: torch.Tensor | None = None,
+        presence_request_indices: torch.Tensor | None = None,
+        output_unique_token_ids: torch.Tensor | None = None,
+        num_output_unique_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.language_model.sample_topk_tokens(
+            hidden_states,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            presence_penalties=presence_penalties,
+            output_token_ids=output_token_ids,
+            output_token_counts=output_token_counts,
+            presence_request_indices=presence_request_indices,
+            output_unique_token_ids=output_unique_token_ids,
+            num_output_unique_tokens=num_output_unique_tokens,
+        )
+
+    def sample_full_tokens(
+        self,
+        hidden_states: torch.Tensor,
+        temperature: float,
+    ) -> torch.Tensor:
+        return self.language_model.sample_full_tokens(
+            hidden_states,
+            temperature=temperature,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

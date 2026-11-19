@@ -4,6 +4,7 @@
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 import vllm.config
 import vllm.ir.ops
@@ -61,6 +62,40 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
     is_deep_gemm_supported,
 )
+
+
+@pytest.mark.parametrize("swizzled", [False, True])
+def test_mxfp8_quantize_fake_tensor_does_not_launch_cuda(monkeypatch, swizzled):
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
+
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("FakeTensor was sent to the eager CUDA implementation")
+
+    monkeypatch.setattr(mxfp8_utils, "_mxfp8_e4m3_quantize_impl", fail_if_called)
+    with FakeTensorMode():
+        x = torch.empty((5, 128), dtype=torch.bfloat16, device="cuda")
+        values, scales = mxfp8_utils.mxfp8_e4m3_quantize(x, swizzled)
+    assert isinstance(values, FakeTensor)
+    assert isinstance(scales, FakeTensor)
+    assert values.shape == (5, 128)
+    assert scales.shape == ((512,) if swizzled else (5, 4))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="MXFP8 fusion patterns are registered on SM120",
+)
+def test_mxfp8_fusion_pattern_registration_does_not_launch_cuda(monkeypatch):
+    from vllm.model_executor.layers.quantization.utils import mxfp8_utils
+
+    def fail_if_called(*args, **kwargs):
+        pytest.fail("FakeTensor was sent to the eager CUDA implementation")
+
+    monkeypatch.setattr(mxfp8_utils, "_mxfp8_e4m3_quantize_impl", fail_if_called)
+    config = VllmConfig()
+    with vllm.config.set_current_vllm_config(config, check_compile=False):
+        RMSNormQuantFusionPass(config)
+
 
 # Kernel and group_shape combinations: (kernel, group_shape)
 # CUDA kernels

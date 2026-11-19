@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -42,6 +43,7 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.outputs import RequestError
+from vllm.platforms.interface import DeviceCapability, Platform, PlatformEnum
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
@@ -548,6 +550,82 @@ def test_schedule(enable_prefix_caching: bool, prompt_logprobs: int | None):
     assert len(scheduler.running) == len(requests)
     for i, request in enumerate(requests):
         assert scheduler.running[i] == request
+
+
+def test_hybrid_decode_reuses_slots_until_a_block_boundary():
+    """Real scheduling keeps KV blocks stable on eligible decode steps."""
+    block_size = 8
+    base = create_scheduler(
+        block_size=block_size,
+        max_model_len=128,
+        max_num_batched_tokens=64,
+        enable_prefix_caching=True,
+    )
+    config = base.vllm_config
+    config.cache_config.mamba_cache_mode = "align"
+    kv_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["attention"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["mamba"],
+                MambaSpec(
+                    block_size=block_size,
+                    shapes=((1, 1),),
+                    dtypes=(torch.float32,),
+                    mamba_cache_mode="align",
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=config,
+        kv_cache_config=kv_config,
+        structured_output_manager=StructuredOutputManager(config),
+        block_size=block_size,
+        hash_block_size=block_size,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=19,
+        max_tokens=32,
+        ignore_eos=True,
+        block_size=block_size,
+    )
+    scheduler.add_request(request)
+    reused = 0
+    for token in range(24):
+        can_reuse = request.request_id in (
+            scheduler.kv_cache_manager.coordinator.reusable_decode_requests(
+                scheduler.running
+            )
+        )
+        previous_blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+        output = scheduler.schedule()
+        if can_reuse:
+            assert output.num_scheduled_tokens[request.request_id] == 1
+            assert scheduler.kv_cache_manager.get_block_ids(request.request_id) == (
+                previous_blocks
+            )
+            reused += 1
+        sampled = [token + 200] if request.num_computed_tokens >= 19 else []
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[request.request_id],
+                sampled_token_ids=[sampled],
+            ),
+        )
+    assert 0 < reused < 24
 
 
 def test_pooling_chunked_prefill_can_finish_at_max_model_len():
@@ -1597,6 +1675,190 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
 def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     scheduler = create_scheduler(cache_aware_admission_window=4, **kwargs)
     assert scheduler.cache_aware_window == 0
+
+
+def _make_gdn_coalescing_scheduler(running_count: int, async_scheduling: bool = False):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=8192,
+        async_scheduling=async_scheduling,
+    )
+    ids = [f"run{i}" for i in range(running_count)]
+    for request in create_requests(
+        num_requests=running_count, num_tokens=8, req_ids=ids
+    ):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=ids,
+            req_id_to_index={req_id: i for i, req_id in enumerate(ids)},
+            sampled_token_ids=[[0] for _ in ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    scheduler._gdn_prefill_coalescing = True
+    return scheduler, ids
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_gdn_prefill_coalescing_defers_one_step_and_admits_waiter(
+    async_scheduling: bool,
+):
+    scheduler, ids = _make_gdn_coalescing_scheduler(8, async_scheduling)
+    (waiting,) = create_requests(num_requests=1, num_tokens=8, req_ids=["wait"])
+    scheduler.add_request(waiting)
+    deferred = scheduler.schedule()
+    assert "wait" not in deferred.num_scheduled_tokens
+    assert all(req_id in deferred.num_scheduled_tokens for req_id in ids)
+    assert waiting.status == RequestStatus.WAITING
+
+    released = scheduler.schedule()
+    assert "wait" in released.num_scheduled_tokens
+    assert any(request.req_id == "wait" for request in released.scheduled_new_reqs)
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_gdn_prefill_coalescing_admits_requests_that_arrive_together(
+    async_scheduling: bool,
+):
+    scheduler, _ = _make_gdn_coalescing_scheduler(8, async_scheduling)
+    first, second = create_requests(
+        num_requests=2, num_tokens=8, req_ids=["first", "second"]
+    )
+    scheduler.add_request(first)
+    deferred = scheduler.schedule()
+    assert "first" not in deferred.num_scheduled_tokens
+    scheduler.add_request(second)
+    released = scheduler.schedule()
+    assert {"first", "second"}.issubset(released.num_scheduled_tokens)
+
+
+@pytest.mark.parametrize("running_count,waiting_count", [(4, 1), (8, 2)])
+def test_gdn_prefill_coalescing_does_not_delay_other_batch_shapes(
+    running_count: int, waiting_count: int
+):
+    scheduler, _ = _make_gdn_coalescing_scheduler(running_count)
+    waiting_ids = [f"wait{i}" for i in range(waiting_count)]
+    for request in create_requests(
+        num_requests=waiting_count, num_tokens=8, req_ids=waiting_ids
+    ):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert all(req_id in output.num_scheduled_tokens for req_id in waiting_ids)
+
+
+def _supported_gdn_coalescing_config():
+    return SimpleNamespace(
+        use_v2_model_runner=True,
+        num_speculative_tokens=0,
+        lora_config=None,
+        kv_transfer_config=None,
+        ec_transfer_config=None,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="qwen3_5",
+                quantization_config={
+                    "quant_method": "compressed-tensors",
+                    "format": "nvfp4-pack-quantized",
+                },
+            ),
+            hf_text_config=SimpleNamespace(hidden_size=1024, num_hidden_layers=24),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1
+        ),
+        cache_config=SimpleNamespace(
+            enable_prefix_caching=True, mamba_cache_mode="align"
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mm_encoder=False),
+    )
+
+
+@pytest.mark.parametrize(
+    "platform,capability,expected",
+    [
+        (PlatformEnum.CUDA, DeviceCapability(12, 0), True),
+        (PlatformEnum.CUDA, DeviceCapability(12, 1), False),
+        (PlatformEnum.CUDA, DeviceCapability(10, 0), False),
+        (PlatformEnum.CUDA, None, False),
+        (PlatformEnum.CPU, DeviceCapability(12, 0), False),
+    ],
+)
+def test_gdn_prefill_coalescing_respects_flag_and_device(
+    monkeypatch, platform, capability, expected
+):
+    import vllm.v1.core.sched.scheduler as scheduler_module
+    from vllm.v1.core.sched.scheduler import _enable_gdn_prefill_coalescing
+
+    class TestPlatform(Platform):
+        _enum = platform
+
+        @classmethod
+        def get_device_capability(cls, device_id=0):
+            return capability
+
+    config = _supported_gdn_coalescing_config()
+    monkeypatch.setattr(scheduler_module, "current_platform", TestPlatform())
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", False)
+    assert not _enable_gdn_prefill_coalescing(config)
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", True)
+    assert _enable_gdn_prefill_coalescing(config) is expected
+
+
+def test_gdn_prefill_coalescing_unavailable_device(monkeypatch):
+    import vllm.v1.core.sched.scheduler as scheduler_module
+    from vllm.v1.core.sched.scheduler import _enable_gdn_prefill_coalescing
+
+    def unavailable_device(*_):
+        raise RuntimeError("device unavailable")
+
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", True)
+    monkeypatch.setattr(
+        scheduler_module,
+        "current_platform",
+        SimpleNamespace(is_cuda=lambda: True, is_device_capability=unavailable_device),
+    )
+    assert not _enable_gdn_prefill_coalescing(_supported_gdn_coalescing_config())
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("", "use_v2_model_runner", False),
+        ("", "num_speculative_tokens", 1),
+        ("", "lora_config", True),
+        ("", "kv_transfer_config", True),
+        ("", "ec_transfer_config", True),
+        ("", "model_config", None),
+        ("model_config.hf_config", "model_type", "other"),
+        ("model_config.hf_config", "quantization_config", None),
+        ("model_config.hf_config", "quantization_config", {"format": "fp8"}),
+        ("model_config.hf_text_config", "hidden_size", 2048),
+        ("model_config.hf_text_config", "num_hidden_layers", 28),
+        ("parallel_config", "tensor_parallel_size", 2),
+        ("parallel_config", "pipeline_parallel_size", 2),
+        ("parallel_config", "data_parallel_size", 2),
+        ("cache_config", "enable_prefix_caching", False),
+        ("cache_config", "mamba_cache_mode", "none"),
+        ("compilation_config", "cudagraph_mm_encoder", True),
+    ],
+)
+def test_gdn_prefill_coalescing_rejects_untested_configs(
+    monkeypatch, section: str, field: str, value
+):
+    from vllm.v1.core.sched.scheduler import _enable_gdn_prefill_coalescing
+
+    config = _supported_gdn_coalescing_config()
+    target = config
+    for name in filter(None, section.split(".")):
+        target = getattr(target, name)
+    setattr(target, field, value)
+    monkeypatch.setattr(envs, "VLLM_GDN_PREFILL_COALESCE", True)
+    assert not _enable_gdn_prefill_coalescing(config)
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):

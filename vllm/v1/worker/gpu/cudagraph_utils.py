@@ -201,9 +201,11 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
-        self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
-        # The stream of the last capture; graphs replayed inside these ones (in
-        # their eager breaks) can capture on it to share the pool's free blocks.
+        self.pool = (
+            current_platform.get_global_graph_pool()
+            if cudagraph_mode and device.type == "cuda"
+            else None
+        )
         self.capture_stream: torch.cuda.Stream | None = None
 
         self._graphs_captured = False
@@ -223,6 +225,7 @@ class CudaGraphManager:
             tuple[int, int, int], list[BatchExecutionDescriptor]
         ] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
+        self.decode_query_lens = set(self.decode_max_reqs)
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
@@ -285,6 +288,25 @@ class CudaGraphManager:
         return replace(
             desc, num_ubatches=num_ubatches, uniform_token_count=uniform_token_count
         )
+
+    def _build_candidates(
+        self,
+        descs_by_token_lora: dict[tuple[int, int], list[BatchExecutionDescriptor]],
+    ) -> dict[tuple[int, int], list[BatchExecutionDescriptor]]:
+        candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
+        for num_active_loras in self.lora_capture_cases:
+            token_counts = sorted(
+                num_tokens
+                for num_tokens, lora_count in descs_by_token_lora
+                if lora_count == num_active_loras
+            )
+            current_range_start = 0
+            for token_cg_size in token_counts:
+                descs = descs_by_token_lora[(token_cg_size, num_active_loras)]
+                for num_tokens in range(current_range_start, token_cg_size + 1):
+                    candidates[(num_tokens, num_active_loras)] = descs
+                current_range_start = token_cg_size + 1
+        return candidates
 
     def _init_candidates(self) -> None:
         """Build the descriptors to capture and the dispatch tables."""
@@ -452,12 +474,24 @@ class CudaGraphManager:
             return self.ubatch_runner.capture_stream
         return current_stream()
 
+    def get_capture_sizes(self) -> list[int]:
+        """Return the distinct token counts that will be captured."""
+        return sorted(
+            {
+                desc.num_tokens
+                for descs in self._capture_descs.values()
+                for desc in descs
+            },
+            reverse=True,
+        )
+
     @torch.inference_mode()
     def capture(
         self,
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        capture_stream_warmup: Callable[[], None] | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -469,10 +503,13 @@ class CudaGraphManager:
                 metadata during warmup.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            capture_stream_warmup: Optional setup on the capture stream.
 
         """
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
+            if capture_stream_warmup is not None:
+                capture_stream_warmup()
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
@@ -844,7 +881,26 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        super().capture(create_forward_fn, progress_bar_desc)
+        capture_sizes = [
+            desc.num_tokens for descs in self._capture_descs.values() for desc in descs
+        ]
+
+        def warmup_capture_stream() -> None:
+            from vllm.model_executor.layers.quantization.utils import (
+                mxfp6_sm120_utils,
+            )
+
+            mxfp6_sm120_utils.warmup_mxfp6_sm120_stream(
+                model,
+                capture_sizes,
+                self.vllm_config.model_config.dtype,
+            )
+
+        super().capture(
+            create_forward_fn,
+            progress_bar_desc,
+            capture_stream_warmup=warmup_capture_stream,
+        )
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

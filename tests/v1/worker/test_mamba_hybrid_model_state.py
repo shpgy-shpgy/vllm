@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -21,7 +22,10 @@ from tests.v1.attention.utils import (
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionBackend,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionBackend,
     Mamba2AttentionMetadataBuilder,
@@ -48,6 +52,26 @@ def _recoverssm_attn_groups(layer_name: str) -> list[list[AttentionGroup]]:
 
 GPU_DEVICE = current_platform.device_type
 HAS_GPU = current_platform.is_cuda_alike() or current_platform.is_xpu()
+
+
+def test_shared_gdn_cache_groups_keep_per_group_aligned_indices():
+    spec = MambaSpec(
+        block_size=320,
+        shapes=((1,),),
+        dtypes=(torch.bfloat16,),
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([f"layer.{i}"], spec) for i in range(3)],
+    )
+    state = object.__new__(MambaHybridModelState)
+    state._mamba_spec = None
+    state._gdn_index_fusion_supported = state._gdn_index_fusion_enabled = True
+    assert state._get_mamba_group_info(config) == ([0, 1, 2], spec)
+    assert not state._gdn_index_fusion_supported
+    assert not state._gdn_index_fusion_enabled
 
 
 def test_prepare_attn_forwards_positions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -479,6 +503,209 @@ def test_chunked_prefill_tail_of_two_or_three_tokens_keeps_the_sentinel(
     metadata = _prepare_attn_metadata(state, monkeypatch, input_batch)
 
     assert metadata.num_decode_draft_tokens_cpu.tolist() == [-1, -1]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("nvfp4", True),
+        ("2b_nvfp4", True),
+        ("bf16", True),
+        ("mxfp8", True),
+        ("text_only_mxfp8", True),
+        ("2b_mxfp8", False),
+        ("other_quant", True),
+        ("unverified_4b_nvfp4", False),
+        ("fp8_block", True),
+        ("fp8_other_block", True),
+        ("fp8_static_activation", True),
+        ("fp8_no_groups", True),
+        ("wrong_hidden_size", False),
+        ("2b_text_nvfp4", False),
+        ("wrong_model_type", False),
+        ("speculative", False),
+        ("non_align", False),
+        ("wrong_architecture", False),
+    ],
+)
+def test_gdn_fusion_model_admission(monkeypatch, case, expected):
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    quant: dict[str, Any] = {
+        "format": "float-quantized",
+        "config_groups": {
+            "group_0": {
+                "weights": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "strategy": "block",
+                    "block_structure": [128, 128],
+                },
+                "input_activations": {
+                    "type": "float",
+                    "num_bits": 8,
+                    "strategy": "group",
+                    "group_size": 128,
+                    "dynamic": True,
+                },
+            }
+        },
+    }
+    if case in ("nvfp4", "2b_nvfp4", "2b_text_nvfp4", "unverified_4b_nvfp4"):
+        quant = {"format": "nvfp4-pack-quantized"}
+    elif case in ("mxfp8", "text_only_mxfp8", "2b_mxfp8"):
+        quant = {"format": "mxfp8-quantized"}
+    elif case == "other_quant":
+        quant = {"format": "other"}
+    elif case == "fp8_other_block":
+        quant["config_groups"]["group_0"]["weights"]["block_structure"] = [64, 64]
+    elif case == "fp8_static_activation":
+        quant["config_groups"]["group_0"]["input_activations"]["dynamic"] = False
+    elif case == "fp8_no_groups":
+        quant["config_groups"] = {}
+
+    hf_config = SimpleNamespace(
+        model_type=(
+            "qwen3_5_moe"
+            if case == "wrong_model_type"
+            else "qwen3_5_text"
+            if case in ("text_only_mxfp8", "2b_mxfp8", "2b_text_nvfp4")
+            else "qwen3_5"
+        ),
+        quantization_config=None if case == "bf16" else quant,
+    )
+    config = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="none" if case == "non_align" else "align",
+            use_kda_recoverssm=False,
+        ),
+        use_flashinfer_replayssm=False,
+        num_speculative_tokens=1 if case == "speculative" else 0,
+        model_config=SimpleNamespace(
+            hf_config=hf_config,
+            hf_text_config=SimpleNamespace(
+                hidden_size=(
+                    2560
+                    if case == "unverified_4b_nvfp4"
+                    else 2048
+                    if case
+                    in (
+                        "wrong_hidden_size",
+                        "2b_nvfp4",
+                        "2b_text_nvfp4",
+                        "2b_mxfp8",
+                    )
+                    else 1024
+                )
+            ),
+        ),
+    )
+    platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        is_device_capability=lambda capability: (
+            capability == 120 and case != "wrong_architecture"
+        ),
+    )
+
+    def init_base(state, _config, _model, _encoder_cache, device):
+        state.max_num_reqs = 4
+        state.device = device
+
+    monkeypatch.setattr(mamba_hybrid, "current_platform", platform)
+    monkeypatch.setattr(DefaultModelState, "__init__", init_base)
+    state = MambaHybridModelState(
+        config, torch.nn.Identity(), None, torch.device("cpu")
+    )
+    assert state._gdn_index_fusion_supported is expected
+    assert state._gdn_index_fusion_enabled is expected
+
+
+def test_gdn_aligned_indices_do_not_leak_into_mixed_batch(monkeypatch):
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
+
+    state = object.__new__(MambaHybridModelState)
+    state._align_mode = True
+    state._gdn_index_fusion_supported = True
+    state._gdn_index_fusion_enabled = True
+    state.model_config = SimpleNamespace(max_model_len=128)
+    state.vllm_config = SimpleNamespace(num_speculative_tokens=0)
+    state._use_flashinfer_replayssm = False
+    state.recoverssm = None
+    mamba_spec = SimpleNamespace(block_size=16, num_speculative_blocks=0)
+    state._get_mamba_group_info = Mock(return_value=([0, 1, 2], mamba_spec))
+    indices = torch.arange(12, dtype=torch.int32).reshape(3, 4, 1)
+    builders = [object.__new__(GDNAttentionMetadataBuilder) for _ in range(3)]
+    for builder in builders:
+        builder.non_spec_state_indices_tensor = torch.empty(4, dtype=torch.int32)
+    groups = [
+        [SimpleNamespace(get_metadata_builder=lambda _, b=b: b)] for b in builders
+    ]
+    tables = tuple(torch.empty((4, 8), dtype=torch.int32) for _ in range(3))
+    batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=4,
+        num_tokens=2,
+        num_tokens_after_padding=4,
+        num_scheduled_tokens=np.array([1, 1]),
+        max_query_len=None,
+        query_start_loc_np=np.array([0, 1, 2, 2, 2], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+        seq_lens=torch.tensor([8, 9, 0, 0], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([8, 9, 0, 0], dtype=torch.int32),
+        is_prefilling_np=np.array([False, False]),
+        prefill_runs_as_decode_np=None,
+        has_prefill=False,
+        dcp_local_seq_lens=None,
+        positions=torch.tensor([7, 8, 0, 0], dtype=torch.int64),
+        prompt_lens=torch.tensor([8, 9, 0, 0], dtype=torch.int32),
+    )
+    observed = []
+
+    def capture_metadata(**_kwargs):
+        observed.append([b._precomputed_aligned_state_indices for b in builders])
+        return {}
+
+    class MockGather:
+        calls = 0
+
+        def __getitem__(self, _grid):
+            def launch(*args, **_kwargs):
+                self.calls += 1
+                for i, out in enumerate(args[4:7]):
+                    out.copy_(indices[i, :, 0])
+
+            return launch
+
+    monkeypatch.setattr(mamba_hybrid, "build_attn_metadata", capture_metadata)
+    gather = MockGather()
+    monkeypatch.setattr(mamba_hybrid, "_gather_three_gdn_state_indices", gather)
+    state.prepare_attn(batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, None)
+    assert all(torch.equal(value, indices[i]) for i, value in enumerate(observed[-1]))
+
+    batch.has_prefill = True
+    state.prepare_attn(batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, None)
+    assert observed[-1] == [None, None, None]
+    assert gather.calls == 1
+
+    groups[-1] = [SimpleNamespace(get_metadata_builder=lambda _: builders[2])]
+    state.prepare_attn(
+        batch,
+        CUDAGraphMode.NONE,
+        tables,
+        torch.empty(0),
+        groups,
+        None,
+        for_capture=True,
+    )
+    assert observed[-1] == [None, None, None]
+    assert gather.calls == 2
+
+    batch.has_prefill = False
+    groups[-1] = [SimpleNamespace(get_metadata_builder=lambda _: builders[0])]
+    state.prepare_attn(batch, CUDAGraphMode.FULL, tables, torch.empty(0), groups, None)
+    assert observed[-1] == [None, None, None]
+    assert gather.calls == 2
 
 
 @pytest.mark.skipif(not HAS_GPU, reason="Requires CUDA or XPU")

@@ -882,6 +882,39 @@ def test_eonly_without_encoder_graph_skips_capture():
     assert runner.capture_model() == 0
 
 
+def test_encoder_dtype_override_falls_back_without_pixel_cast(monkeypatch):
+    """Normalized floating pixels cannot be copied into a raw uint8 graph."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    mgr = object.__new__(EncoderCudaGraphManager)
+    pixels = torch.tensor([[0.125, -0.75]], dtype=torch.bfloat16)
+    expected = pixels + 1
+    graph = Mock()
+    meta = SimpleNamespace(
+        input_buffers={
+            "pixel_values": torch.zeros_like(pixels, dtype=torch.uint8),
+            "sequence_lengths": None,
+        },
+        graph=graph,
+    )
+    monkeypatch.setattr(mgr, "_get_graph_set", lambda *_: {16: meta})
+    monkeypatch.setattr(mgr, "_get_item_specs", lambda *_: [EncoderItemSpec(1, 1)])
+    mgr.max_batch_size = mgr.max_frames_per_batch = 1
+    mgr.graph_hits = mgr.graph_misses = 0
+    replay = EncoderCudaGraphReplayBuffers(
+        values={"pixel_values": pixels, "sequence_lengths": None}
+    )
+    mgr.model = SimpleNamespace(
+        prepare_encoder_cudagraph_replay_buffers=lambda *_: replay,
+        encoder_eager_forward=lambda *_, **__: expected,
+    )
+    assert mgr._run_budget_graph({}, 16) is expected
+    graph.replay.assert_not_called()
+    assert mgr.graph_misses == 1 and mgr.graph_hits == 0
+    assert not meta.input_buffers["pixel_values"].any()
+
+
 # ---------------------------------------------------------------------------
 # SimpleMockViTVideoModel — extends SimpleMockViTModel with video support
 # ---------------------------------------------------------------------------

@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen3.5 model — hardware-isolated entry point.
 
-Only the NVIDIA variant migrates to the new eager + breakable CUDA-graph
-modelling code with explicit fused kernels. ROCm and all other platforms keep
+NVIDIA except SM120 uses eager + breakable CUDA graphs. SM120 keeps the
+compiled model required by the Mach adapters. ROCm and other platforms keep
 the previous torch.compile implementation in ``vllm/model_executor/models/``
 so their behavior is unchanged.
 """
 
 from typing import TYPE_CHECKING
 
+from vllm.mach.mxfp6.auto_defaults import use_sm120_qwen35_compile_path
 from vllm.platforms import current_platform
 
-if TYPE_CHECKING or current_platform.is_cuda():
+if TYPE_CHECKING or (
+    current_platform.is_cuda() and not use_sm120_qwen35_compile_path()
+):
     from .nvidia.model import (
         Qwen3_5ForCausalLM,
         Qwen3_5ForCausalLMBase,

@@ -406,6 +406,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     **self._engine_reasoning_kwargs(
                         request, parser, chat_template_kwargs, prompt_token_ids
                     ),
+                    headers=raw_request.headers if raw_request else None,
                 )
 
             generators.append(generator)

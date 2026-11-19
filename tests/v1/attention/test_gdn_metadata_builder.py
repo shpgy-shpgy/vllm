@@ -368,15 +368,56 @@ def _build_non_spec(
     is_prefilling: list[bool] | None,
     full_cuda_graph: bool = False,
 ):
-    common_attn_metadata = create_common_attn_metadata(
-        batch, BLOCK_SIZE, DEVICE
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, DEVICE, arange_block_indices=True
     ).replace(
         is_prefilling=None
         if is_prefilling is None
         else torch.tensor(is_prefilling, dtype=torch.bool)
     )
     builder = _create_gdn_builder(full_cuda_graph=full_cuda_graph)
-    return builder, common_attn_metadata, builder.build(0, common_attn_metadata)
+    return builder, common, builder.build(0, common)
+
+
+@pytest.mark.parametrize("full_cuda_graph", [False, True])
+def test_precomputed_state_indices_and_fallback(full_cuda_graph: bool):
+    batch = BatchSpec(seq_lens=[40, 30, 20], query_lens=[1, 1, 1])
+    builder, common, baseline = _build_non_spec(
+        batch, [False, False, False], full_cuda_graph
+    )
+    assert baseline.non_spec_state_indices_tensor is not None
+    baseline_indices = baseline.non_spec_state_indices_tensor.clone()
+    precomputed = torch.tensor([[17], [23], [42]], dtype=torch.int32)
+    builder._precomputed_aligned_state_indices = precomputed
+
+    fused = builder.build(0, common)
+    assert torch.equal(fused.non_spec_state_indices_tensor, precomputed[:, 0])
+    assert builder._precomputed_aligned_state_indices is None
+
+    builder._precomputed_aligned_state_indices = None
+    fallback = builder.build(0, common)
+    assert torch.equal(fallback.non_spec_state_indices_tensor, baseline_indices)
+
+
+def test_direct_state_indices_are_consumed_once():
+    batch = BatchSpec(seq_lens=[40, 30, 20], query_lens=[1, 1, 1])
+    builder, common, baseline = _build_non_spec(batch, [False] * 3, True)
+    assert baseline.non_spec_state_indices_tensor is not None
+    baseline_indices = baseline.non_spec_state_indices_tensor.clone()
+    expected = torch.tensor([17, 23, 42], dtype=torch.int32)
+    builder.non_spec_state_indices_tensor[:3].copy_(expected)
+    builder._precomputed_aligned_state_indices = builder.non_spec_state_indices_tensor[
+        :3, None
+    ]
+    builder._precomputed_aligned_indices_direct = True
+
+    fused = builder.build(0, common)
+    assert torch.equal(fused.non_spec_state_indices_tensor, expected)
+    assert builder._precomputed_aligned_state_indices is None
+    assert not builder._precomputed_aligned_indices_direct
+
+    fallback = builder.build(0, common)
+    assert torch.equal(fallback.non_spec_state_indices_tensor, baseline_indices)
 
 
 @pytest.mark.parametrize(
@@ -411,12 +452,37 @@ def test_one_token_chunk_classification(
         assert meta.has_initial_state is None
 
 
+@pytest.mark.parametrize("batch_size", [64, 65])
+@pytest.mark.parametrize(
+    "seq_len,is_prefilling,num_prefills",
+    [(100, False, 0), (65, True, 0), (1, True, 1)],
+)
+def test_one_token_chunk_classification_at_batch_boundary(
+    batch_size, seq_len, is_prefilling, num_prefills
+):
+    """Both small and large batches preserve stateless-first-token handling."""
+    batch = BatchSpec(
+        seq_lens=[100] * (batch_size - 1) + [seq_len],
+        query_lens=[1] * batch_size,
+    )
+    _, _, meta = _build_non_spec(batch, [False] * (batch_size - 1) + [is_prefilling])
+
+    assert (meta.num_decodes, meta.num_prefills) == (
+        batch_size - num_prefills,
+        num_prefills,
+    )
+    if num_prefills:
+        assert meta.has_initial_state is not None
+        assert not meta.has_initial_state[-1].item()
+
+
 def test_one_token_first_chunk_excludes_padding():
-    """Neither padding requests nor padding tokens count as prefill work."""
+    """Padded rows must not enter the first-token prefill region."""
     common = create_common_attn_metadata(
         BatchSpec(seq_lens=[100, 1, 0, 0], query_lens=[1, 1, 0, 0]),
         BLOCK_SIZE,
         DEVICE,
+        arange_block_indices=True,
     ).replace(
         is_prefilling=torch.tensor([False, True, False, False], dtype=torch.bool),
         num_actual_tokens=4,
@@ -429,13 +495,61 @@ def test_one_token_first_chunk_excludes_padding():
     assert meta.num_prefill_tokens == 1
 
 
-def test_cudagraph_capture_batch_stays_decode_only():
-    """Capture rows have no history, but must still select decode kernels."""
-    batch = BatchSpec(seq_lens=[1] * 4, query_lens=[1] * 4)
-    builder, common_attn_metadata, _ = _build_non_spec(
-        batch, [False] * 4, full_cuda_graph=True
+def test_single_first_token_masks_existing_state():
+    """A lone first token must initialize its state even without decode peers."""
+    _, _, meta = _build_non_spec(
+        BatchSpec(seq_lens=[1], query_lens=[1]), is_prefilling=[True]
     )
-    meta = builder.build_for_cudagraph_capture(common_attn_metadata)
+
+    assert meta.num_decodes == 0
+    assert meta.num_prefills == 1
+    assert meta.has_initial_state is not None
+    assert meta.has_initial_state.tolist() == [False]
+
+
+def test_first_token_and_long_prefill_exclude_padding():
+    """A mixed batch must initialize the first token and ignore padded rows."""
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[100, 1, 20, 0, 0], query_lens=[1, 1, 20, 0, 0]),
+        BLOCK_SIZE,
+        DEVICE,
+        arange_block_indices=True,
+    ).replace(
+        is_prefilling=torch.tensor([False, True, True, False, False]),
+        num_actual_tokens=24,
+    )
+    meta = _create_gdn_builder().build(0, common)
+
+    assert (meta.num_decodes, meta.num_prefills) == (1, 2)
+    assert (meta.num_decode_tokens, meta.num_prefill_tokens) == (1, 21)
+    assert meta.has_initial_state is not None
+    assert meta.has_initial_state[:3].tolist() == [True, False, False]
+
+
+@pytest.mark.parametrize("is_prefilling", [None, [False, False, False, False]])
+def test_padded_decode_batch_stays_decode_only(is_prefilling):
+    """Padded graph rows must retain the decode batch's padded token count."""
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[100, 90, 0, 0], query_lens=[1, 1, 0, 0]),
+        BLOCK_SIZE,
+        DEVICE,
+        arange_block_indices=True,
+    ).replace(
+        is_prefilling=None if is_prefilling is None else torch.tensor(is_prefilling),
+        num_actual_tokens=4,
+    )
+    meta = _create_gdn_builder(full_cuda_graph=True).build(0, common)
+
+    assert (meta.num_decodes, meta.num_prefills) == (4, 0)
+    assert (meta.num_decode_tokens, meta.num_prefill_tokens) == (4, 0)
+    assert meta.has_initial_state is None
+
+
+def test_cudagraph_capture_batch_stays_decode_only():
+    """Capture dummy rows have no history, but must remain decodes."""
+    batch = BatchSpec(seq_lens=[1] * 4, query_lens=[1] * 4)
+    builder, common, _ = _build_non_spec(batch, [False] * 4, full_cuda_graph=True)
+    meta = builder.build_for_cudagraph_capture(common)
 
     assert meta.num_prefills == 0
     assert meta.num_decodes == 4
@@ -443,11 +557,11 @@ def test_cudagraph_capture_batch_stays_decode_only():
     staged = meta.non_spec_state_indices_tensor
     assert staged is not None
     assert staged.data_ptr() == builder.non_spec_state_indices_tensor.data_ptr()
-    torch.testing.assert_close(staged, common_attn_metadata.block_table_tensor[:, 0])
+    torch.testing.assert_close(staged, common.block_table_tensor[:, 0])
 
 
 def _create_checkpoint_builder_and_batch(
-    num_spec: int, prefix_match_unit: int | None = 16
+    num_spec: int, prefix_match_unit: int | None = 16, checkpoint_alignment: int = 16
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B",
@@ -467,7 +581,7 @@ def _create_checkpoint_builder_and_batch(
         mamba_cache_mode="align",
         num_speculative_blocks=num_spec,
         num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=16,
+        prefill_checkpoint_alignment=checkpoint_alignment,
     )
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=mamba_spec,
@@ -552,6 +666,28 @@ def test_update_block_table_regathers_checkpoint(num_spec):
     )
 
 
+def test_flashinfer_exports_prefill_rows_at_original_conv_offsets():
+    builder, common, _ = _create_checkpoint_builder_and_batch(
+        0, prefix_match_unit=64, checkpoint_alignment=64
+    )
+    if builder.gdn_prefill_backend != "flashinfer":
+        pytest.skip("requires the FlashInfer GDN backend")
+    meta = builder.build(0, common)
+
+    assert meta.checkpoint is not None
+    assert meta.checkpoint.request_rows is not None
+    assert meta.checkpoint.request_rows.tolist() == [1, 2]
+    assert meta.checkpoint.offsets == [64, 0]
+    assert meta.flashinfer_checkpoint_plan is not None
+    assert meta.flashinfer_checkpoint_plan.export_query_start_loc.tolist() == [
+        1,
+        101,
+        200,
+    ]
+    assert meta.prefill_query_start_loc is not None
+    assert meta.prefill_query_start_loc.tolist() == [0, 100, 199]
+
+
 def test_plan_flashinfer_checkpoints_selects_the_state_at_each_offset():
     """Each checkpoint row maps to the state FlashInfer emits at its offset.
 
@@ -567,3 +703,91 @@ def test_plan_flashinfer_checkpoints_selects_the_state_at_each_offset():
     # Row 1: state after 128 tokens of the first prefill. Row 3: after 192
     # tokens of the third prefill, whose states start at index 3.
     assert rows == [0, 1, 0, 5]
+
+
+@pytest.mark.parametrize("backend", ["flashinfer", "triton"])
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,expected_starts",
+    [
+        ([10, 20], [1, 1], None),
+        ([9, 15], [9, 7], [0, 9, 16]),
+        ([10, 20, 9, 15], [1, 1, 9, 7], [0, 9, 16]),
+    ],
+)
+def test_prefill_metadata_matches_backend_requirements(
+    backend, seq_lens, query_lens, expected_starts, monkeypatch
+):
+    """Reuse FlashInfer offsets; retain FLA chunk indices on the Triton path."""
+    builder = _create_gdn_builder()
+    builder.gdn_prefill_backend = backend
+    if backend == "flashinfer":
+
+        def unexpected_chunk_metadata(*args, **kwargs):
+            pytest.fail("FlashInfer must not build unused FLA chunk metadata")
+
+        monkeypatch.setattr(builder, "_build_chunk_metadata", unexpected_chunk_metadata)
+    meta = _build(builder, BatchSpec(seq_lens=seq_lens, query_lens=query_lens))
+    if expected_starts is None:
+        assert meta.prefill_query_start_loc is None
+        assert meta.chunk_indices is None and meta.chunk_offsets is None
+        return
+    starts = meta.prefill_query_start_loc
+    assert starts is not None and starts.tolist() == expected_starts
+    if backend == "flashinfer":
+        assert starts.dtype == torch.int64
+        assert starts.to(torch.int64).data_ptr() == starts.data_ptr()
+        assert meta.chunk_indices is None and meta.chunk_offsets is None
+    else:
+        assert starts.dtype == torch.int32
+        assert meta.chunk_indices is not None and meta.chunk_offsets is not None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("block_size", [16, 320, 560])
+@pytest.mark.parametrize("num_requests", [0, 1, 4, 16, 64, 65, 256])
+@pytest.mark.parametrize("num_speculative_blocks", [0, 2])
+@pytest.mark.parametrize("strided", [False, True])
+def test_aligned_state_indices_match_cpu_and_replay(
+    block_size, num_requests, num_speculative_blocks, strided
+):
+    """Preserve padded rows, block boundaries, strides and graph input updates."""
+    from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
+
+    spec = MambaSpec(
+        block_size=block_size,
+        shapes=((16, 128),),
+        dtypes=(torch.bfloat16,),
+        num_speculative_blocks=num_speculative_blocks,
+    )
+    lengths = torch.tensor(
+        [0, 1, block_size - 1, block_size, block_size + 1, 2 * block_size],
+        device="cuda",
+        dtype=torch.int32,
+    ).repeat((2 * num_requests + 5) // 6)[: 2 * num_requests]
+    lengths = lengths[::2] if strided else lengths[:num_requests]
+    table = torch.arange(
+        (num_requests + 3) * 128, device="cuda", dtype=torch.int32
+    ).reshape(num_requests + 3, 128)
+    if strided:
+        table = table[:, ::2]
+
+    def select(table, lengths):
+        return mamba_get_block_table_tensor(table, lengths, spec, "align")
+
+    torch.testing.assert_close(
+        select(table, lengths).cpu(),
+        select(table.cpu(), lengths.cpu()),
+        rtol=0,
+        atol=0,
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = select(table, lengths)
+    for increment in (1, block_size):
+        lengths.add_(increment)
+        graph.replay()
+        torch.testing.assert_close(
+            result.cpu(), select(table.cpu(), lengths.cpu()), rtol=0, atol=0
+        )
+    for mode in ("all", "none"):
+        assert mamba_get_block_table_tensor(table, lengths, spec, mode) is table

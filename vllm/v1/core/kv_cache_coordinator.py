@@ -15,6 +15,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
     get_manager_for_kv_cache_spec,
@@ -182,6 +183,27 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        mamba = [m for m in self.single_type_managers if type(m) is MambaManager]
+        self.can_batch_decode_slots = bool(mamba) and all(
+            type(m) is FullAttentionManager
+            or (type(m) is MambaManager and m.num_speculative_blocks == 0)
+            for m in self.single_type_managers
+        )
+        self._decode_publication_block_size = (
+            hash_block_size
+            if enable_caching
+            and mamba
+            and not self.eagle_group_ids
+            and not self.num_reprefillable_tokens
+            and not num_hash_lookahead_tokens
+            and all(
+                type(m) in (FullAttentionManager, MambaManager)
+                and m.block_size == hash_block_size == scheduler_block_size
+                for m in self.single_type_managers
+            )
+            else 0
+        )
+        self._mamba_checkpoints = tuple(m._checkpoints for m in mamba)
 
         # A positive retention interval must be a multiple of the base hit granularity
         # (``scheduler_block_size``) to land on real cache-hit boundaries.
@@ -190,6 +212,23 @@ class KVCacheCoordinator(ABC):
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+
+    def reusable_decode_requests(self, running: Sequence[Request]) -> set[str]:
+        """Requests whose next single-token allocation has no resource delta."""
+        if not self.can_batch_decode_slots:
+            return set()
+        reusable = set()
+        for req in running:
+            pos = req.num_computed_tokens
+            if pos <= req.num_prompt_tokens or req.has_encoder_inputs:
+                continue
+            processed = pos - req.num_in_flight_tokens
+            if all(
+                m.can_reuse_decode_slot(req.request_id, pos, processed)
+                for m in self.single_type_managers
+            ):
+                reusable.add(req.request_id)
+        return reusable
 
     def get_num_blocks_to_allocate(
         self,
@@ -365,6 +404,20 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        block_size = self._decode_publication_block_size
+        if block_size and num_computed_tokens >= request.num_prompt_tokens + block_size:
+            # Both the scheduler and the output consumer can visit the same
+            # boundary. Consult the actual published cursors: a delayed hash
+            # or a resumed prefill checkpoint must still reach the managers.
+            full_blocks = min(
+                num_computed_tokens // block_size, len(request.block_hashes)
+            )
+            req_id = request.request_id
+            if all(
+                m.num_cached_block.get(req_id, 0) >= full_blocks
+                for m in self.single_type_managers
+            ) and not any(req_id in pending for pending in self._mamba_checkpoints):
+                return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             self.scheduler_block_size,

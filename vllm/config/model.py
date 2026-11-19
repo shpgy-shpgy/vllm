@@ -472,6 +472,9 @@ class ModelConfig:
     mm_device_do_normalize: InitVar[bool | None] = None
     mm_processor_device: InitVar[MMProcessorDevice | None] = None
 
+    mach_qwen35_08b: bool = field(default=False, init=False, repr=False)
+    """Internal SM120 admission shared by API preprocessing and model workers."""
+
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
         `ignored_factors` if it does not affect the computation graph.
@@ -483,6 +486,7 @@ class ModelConfig:
         the final hidden states.
         """
         ignored_factors = {
+            "mach_qwen35_08b",
             "convert",
             "tokenizer",
             "tokenizer_mode",
@@ -521,6 +525,8 @@ class ModelConfig:
         }
 
         factors = get_compile_factors(self, ignored_factors)
+        if self.mach_qwen35_08b:
+            factors["mach_qwen35_08b"] = True
 
         # NOTE: For some models (e.g, Qwen3-VL), whether the MM code path is enabled
         # affects the computation graph of the language model.
@@ -2361,6 +2367,33 @@ class ModelConfig:
             self.quantization == "compressed-tensors"
             and quant_config is not None
             and "nvfp4" in quant_config.get("format", "").lower()
+        )
+
+    def is_mxfp6_w6a8_quantized(self) -> bool:
+        """Return whether this is a Quark MXFP6 W6A8 checkpoint."""
+        if self.quantization != "quark":
+            return False
+
+        quant_config = self.model_arch_config.quantization_config
+        if quant_config is None:
+            return False
+
+        global_config = quant_config.get("global_quant_config", {})
+        weight_config = global_config.get("weight") or {}
+        input_config = global_config.get("input_tensors") or {}
+        return (
+            weight_config.get("dtype") == "fp6_e3m2"
+            and weight_config.get("qscheme") == "per_group"
+            and weight_config.get("group_size") == 32
+            and weight_config.get("scale_format") == "e8m0"
+            and weight_config.get("symmetric") is True
+            and not weight_config.get("is_dynamic")
+            and input_config.get("dtype") == "fp8_e4m3"
+            and input_config.get("qscheme") == "per_group"
+            and input_config.get("group_size") == 32
+            and input_config.get("scale_format") == "e8m0"
+            and input_config.get("symmetric") is True
+            and input_config.get("is_dynamic") is True
         )
 
 

@@ -9,7 +9,10 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -126,10 +129,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         assert self.prefill_cudagraph_manager is not None
         if self.prefill_cudagraph_manager.use_breakable_cg:
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
+        prefill_manager = self.prefill_cudagraph_manager
+
+        # Warm Stream-K's current capture stream before recording the graph.
+        def warmup_capture_stream(manager: CudaGraphManager) -> None:
+            from vllm.model_executor.layers.quantization.utils import (
+                mxfp6_sm120_utils,
+            )
+
+            mxfp6_sm120_utils.warmup_mxfp6_sm120_stream(
+                self.model,
+                manager.get_capture_sizes(),
+                self.dtype,
+            )
 
         input_buffers, attn_groups = self._prefill_capture_inputs()
         self.on_prefill_begin(self.max_num_reqs)
-        self.prefill_cudagraph_manager.capture(
+        prefill_manager.capture(
             self._prefill,
             self.model_state,
             input_buffers,
@@ -138,20 +154,23 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             self.kv_cache_config,
             progress_bar_desc="Capturing prefill CUDA graphs",
             slot_mappings_buffer=self._prefill_capture_slot_mappings(),
+            capture_stream_warmup=lambda: warmup_capture_stream(prefill_manager),
         )
         self.on_prefill_end(self.max_num_reqs)
 
         if self.num_speculative_steps == 1:
             return
 
-        assert self.decode_cudagraph_manager is not None
         self.on_multi_step_decode_begin(self.max_num_reqs)
+        # Capture either the fused decode loop or one decode step per graph.
+        decode_manager = self.decode_cudagraph_manager
+        assert decode_manager is not None
         decode_fn = (
             self._fused_multi_step_decode
             if self.supports_decode_metadata_update
             else self._decode
         )
-        self.decode_cudagraph_manager.capture(
+        decode_manager.capture(
             decode_fn,
             self.model_state,
             self.input_buffers,
@@ -161,6 +180,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
             progress_bar_desc="Capturing decode CUDA graphs",
             specialize_spec_tokens=self.supports_decode_metadata_update
             and self.speculative_config.uses_dynamic_speculative_decoding(),
+            capture_stream_warmup=lambda: warmup_capture_stream(decode_manager),
         )
         self.on_multi_step_decode_end(self.max_num_reqs)
 

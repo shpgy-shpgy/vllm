@@ -7,6 +7,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import field, fields
+from math import lcm
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -23,6 +24,7 @@ from vllm.config.utils import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 if TYPE_CHECKING:
@@ -1682,6 +1684,68 @@ class CompilationConfig:
 
         self.cudagraph_mode = cudagraph_mode
         return cudagraph_mode
+
+    def get_cudagraph_capture_sizes_for_decode(
+        self,
+        uniform_decode_query_len: int,
+        tensor_parallel_size: int = 1,
+    ) -> list[int]:
+        """Return capture sizes for FULL decode graphs without mutating config.
+
+        Speculative decode FULL graphs require token counts to be a multiple of
+        the per-request query length. Mixed/prefill PIECEWISE graphs do not have
+        this constraint, so callers should use this helper only for decode graph
+        keys and keep ``cudagraph_capture_sizes`` unchanged.
+        """
+        if not self.cudagraph_capture_sizes:
+            return []
+
+        multiple_of = uniform_decode_query_len
+        if tensor_parallel_size > 1 and self.pass_config.enable_sp:
+            multiple_of = lcm(uniform_decode_query_len, tensor_parallel_size)
+
+        if multiple_of <= 1:
+            return list(self.cudagraph_capture_sizes)
+
+        assert self.max_cudagraph_capture_size is not None
+        rounded_sizes = sorted(
+            {
+                rounded_size
+                for size in self.cudagraph_capture_sizes
+                if (rounded_size := round_up(size, multiple_of))
+                <= self.max_cudagraph_capture_size
+            }
+        )
+
+        if len(rounded_sizes) == 0 and multiple_of <= self.max_cudagraph_capture_size:
+            # If all configured sizes round past the max, still capture the
+            # smallest valid decode graph.
+            rounded_sizes = [multiple_of]
+
+        if len(rounded_sizes) == 0:
+            raise ValueError(
+                f"No valid decode cudagraph sizes after rounding to multiple of "
+                f"{multiple_of} (num_speculative_tokens + 1 or lcm with tp if "
+                f"sequence parallelism is enabled). Please adjust "
+                f"num_speculative_tokens ({uniform_decode_query_len - 1}), "
+                f"max_cudagraph_capture_size ({self.max_cudagraph_capture_size}), "
+                f"or cudagraph_capture_sizes ({self.cudagraph_capture_sizes})."
+            )
+
+        return rounded_sizes
+
+    def adjust_cudagraph_sizes_for_spec_decode(
+        self, uniform_decode_query_len: int, tensor_parallel_size: int
+    ):
+        if not self.cudagraph_capture_sizes or uniform_decode_query_len <= 1:
+            return
+
+        rounded_sizes = self.get_cudagraph_capture_sizes_for_decode(
+            uniform_decode_query_len,
+            tensor_parallel_size,
+        )
+        self.max_cudagraph_capture_size = rounded_sizes[-1]
+        self.cudagraph_capture_sizes = rounded_sizes
 
     def get_compile_ranges(self) -> list[Range]:
         """Get the compile ranges for the compilation config."""

@@ -1135,3 +1135,30 @@ class TestFlashInferDistributionMatch:
             f"{label}: distribution differs from theoretical: "
             f"chi2={chi2:.2f} p_value={p_value:.2e} alpha={self.ALPHA}"
         )
+
+
+@pytest.mark.parametrize("top_k", [1, 8, 64])
+@pytest.mark.parametrize("top_p", [None, 0.9])
+def test_compact_triton_sampling_preserves_filter_support(top_k, top_p):
+    """Compact sampling must retain only reference top-k/top-p candidates."""
+    from vllm.v1.sample.ops.topk_topp_triton import (
+        apply_top_k_top_p_and_sample_small_topk_parallel_triton,
+    )
+
+    device = torch.device(DEVICE_TYPE)
+    generator = torch.Generator(device=device).manual_seed(1729)
+    logits = torch.randn(16, 4096, device=device, generator=generator)
+    k = torch.full((16,), top_k, device=device, dtype=torch.int32)
+    p = None if top_p is None else torch.full((16,), top_p, device=device)
+    seeds = torch.arange(16, dtype=torch.int64, device=device)
+    reference = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    first = apply_top_k_top_p_and_sample_small_topk_parallel_triton(
+        logits.clone(), k, p, seeds, top_k
+    ).clone()
+    second = apply_top_k_top_p_and_sample_small_topk_parallel_triton(
+        logits.clone(), k, p, seeds, top_k
+    )
+    torch.testing.assert_close(first, second, atol=0, rtol=0)
+    assert torch.isfinite(reference.gather(1, first[:, None])).all()
+    if top_k == 1:
+        torch.testing.assert_close(first, logits.argmax(dim=-1), atol=0, rtol=0)

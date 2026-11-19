@@ -4,6 +4,10 @@
 import importlib.util
 import os
 
+from vllm._flashinfer_sm120 import prefer_validated_flashinfer
+
+prefer_validated_flashinfer()
+
 
 def _get_torch_root():
     """Locate the installed torch package without importing it."""

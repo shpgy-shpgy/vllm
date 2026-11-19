@@ -41,6 +41,31 @@ If other strategies don't solve the problem, it's likely that the vLLM instance 
 - `export VLLM_TRACE_FUNCTION=1` to record all function calls for inspection in the log files to tell which function crashes or hangs. (WARNING: This flag will slow down the token generation by **over 100x**. Do not use unless absolutely needed.)
 
 The DP coordinator's `Received stats for out-of-order step` diagnostic is logged at DEBUG level. Statistics from different engines can arrive in a different step order; this message alone does not indicate a failed request. Set `VLLM_LOGGING_LEVEL=DEBUG` to inspect these reports.
+## NVIDIA Xid events
+
+On NVIDIA CUDA, each GPU worker subscribes to its GPU's NVML Xid events after
+CUDA device initialization. Events are logged with the GPU index, UUID, PCI
+address, and Xid code. The CUDA device must correspond to a physical GPU UUID;
+MIG instances are not currently supported. Set `VLLM_XID_MONITOR=log` to only
+report events, or `VLLM_XID_MONITOR=off` to disable monitoring. In `log` mode,
+an NVML setup or runtime failure is logged and the worker continues without
+Xid monitoring.
+
+The default `VLLM_XID_MONITOR=fail` exits the worker with code 70 when NVML
+reports one of these Xids: `13, 31, 32, 43, 46, 48, 62, 64, 79, 94, 95, 109, 110,
+119, 120, 140, 143, 158`. This policy includes application-level failures
+and is intended for GPUs dedicated to the vLLM instance. Other Xids, including
+cleanup event 45, are logged without triggering an exit. Exiting interrupts
+active requests and lets the vLLM executor detect the worker failure. If NVML
+registration fails, startup fails; if monitoring fails later, the worker exits
+with code 71. In `fail` mode, the API server exits nonzero when its engine dies
+unexpectedly, including for failures unrelated to Xids. Setting
+`VLLM_KEEP_ALIVE_ON_ENGINE_DEATH=1` keeps the API server alive instead.
+
+Xid events are GPU-wide and may be caused by another process using the same
+GPU. NVML reports events only after subscription and may not deliver every
+kernel Xid message. For more diagnostic details, inspect the host's
+kernel log, for example `journalctl -k -b | grep -i 'NVRM: Xid'`.
 
 ## Breakpoints
 

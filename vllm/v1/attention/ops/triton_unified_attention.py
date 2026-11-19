@@ -850,6 +850,18 @@ def reduce_segments(
     if seq_len <= 0:
         return
 
+    if seq_len == 0:
+        dims = tl.arange(0, HEAD_SIZE_PADDED)
+        tl.store(
+            output_ptr
+            + query_token_idx * output_stride_0
+            + query_head_idx * output_stride_1
+            + dims,
+            0.0,
+            mask=dims < HEAD_SIZE,
+        )
+        return
+
     # number of segments for this particular sequence
     num_segments = NUM_SEGMENTS_PER_SEQ
     tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
@@ -987,6 +999,8 @@ def unified_attention(
     # Gemma4: clamp mm_prefix bidirectional ranges by the sliding window.
     # Default False keeps the original behavior for every other model.
     mm_prefix_clamp_sliding_window: bool = False,
+    split_kv_query_len_threshold: int = MAX_3D_QUERY_LEN,
+    split_kv_tile_size: int | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1235,6 +1249,7 @@ def unified_attention(
             )
         )
         or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
+        or max_seqlen_q > split_kv_query_len_threshold
         or is_batch_invariant
     )
     if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
@@ -1383,6 +1398,8 @@ def unified_attention(
         grid = (total_num_q_blocks, num_kv_heads)
         tile_size = TILE_SIZE_PREFILL
     else:
+        if split_kv_tile_size is not None:
+            TILE_SIZE_DECODE = split_kv_tile_size
         grid = (total_num_q_blocks, num_kv_heads, num_par_softmax_segments)
         tile_size = TILE_SIZE_DECODE
 

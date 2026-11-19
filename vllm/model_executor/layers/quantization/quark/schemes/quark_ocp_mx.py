@@ -5,6 +5,7 @@ from collections.abc import Callable
 from fractions import Fraction
 
 import torch
+import torch.nn.functional as F
 
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
@@ -17,6 +18,12 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp6_sm120_utils import (
+    is_mxfp6_sm120_available,
+    mxfp6_sm120_gemm,
+    mxfp6_sm120_quantize_mxfp8_packed,
+    pack_mxfp6_sm120_scales,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_SCALE_DTYPE,
@@ -33,6 +40,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp6E2M3Static,
     kMxfp6E3M2Static,
+    kMxfp8Dynamic,
     kMxfp8Static,
 )
 from vllm.model_executor.parameter import (
@@ -75,6 +83,7 @@ class QuarkOCP_MX(QuarkScheme):
             else None
         )
 
+        self.use_mxfp6_sm120 = False
         self.is_unpacked = self.weight_dtype in OCP_MX_UNPACKED_DTYPES
 
         if self.is_unpacked:
@@ -90,7 +99,37 @@ class QuarkOCP_MX(QuarkScheme):
             # warnings below do not apply.
             return
 
-        if not current_platform.supports_mx():
+        # This exact Quark configuration is the W6A8 format implemented by
+        # the optional SM120 backend.  It must be selected before creating
+        # the generic MXFP6 emulation kernel; otherwise every dense layer is
+        # dequantized to a high-precision temporary during profiling.
+        is_mxfp6_sm120_config = self._is_mxfp6_sm120_config()
+        self.use_mxfp6_sm120 = is_mxfp6_sm120_config and is_mxfp6_sm120_available()
+        self.output_size_per_partition: int | None = None
+        self.input_size_per_partition: int | None = None
+        self.padded_input_size_per_partition: int | None = None
+        self.emulate = not self.use_mxfp6_sm120 and (
+            not current_platform.supports_mx()
+            or self.input_dtype != "mxfp4"
+            or self.weight_dtype != "mxfp4"
+        )
+
+        if self.use_mxfp6_sm120:
+            logger.info_once(
+                "Using the mxfp6-sm120 native W6A8 kernel for Quark "
+                "E3M2 weights and dynamic E4M3 activations."
+            )
+        elif (
+            is_mxfp6_sm120_config
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+        ):
+            logger.warning_once(
+                "The Quark W6A8 checkpoint is compatible with the native "
+                "SM120 kernel, but mxfp6-sm120 could not be loaded. "
+                "Falling back to MXFP6 emulation."
+            )
+        elif not current_platform.supports_mx():
             logger.warning_once(
                 "The current platform does not support native MXFP4/MXFP6 "
                 "computation. Simulated weight dequantization and activation "
@@ -98,8 +137,10 @@ class QuarkOCP_MX(QuarkScheme):
                 "layers computed in high precision."
             )
 
-        if current_platform.supports_mx() and (
-            self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4"
+        if (
+            not self.use_mxfp6_sm120
+            and current_platform.supports_mx()
+            and (self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4")
         ):
             logger.warning_once(
                 "The current platform supports native MXFP4/MXFP6 "
@@ -109,6 +150,19 @@ class QuarkOCP_MX(QuarkScheme):
                 "QDQ (quantize and dequantize) will be used, with the linear "
                 "layers computed in high precision."
             )
+
+    def _is_mxfp6_sm120_config(self) -> bool:
+        return (
+            self.weight_quant_key == kMxfp6E3M2Static
+            and self.activation_quant_key == kMxfp8Dynamic
+            and self.scale_block_rows == 1
+        )
+
+    @staticmethod
+    def _is_mxfp6_sm120_problem_supported(
+        output_features: int, input_features: int
+    ) -> bool:
+        return output_features % 8 == 0 and input_features % 128 == 0
 
     def get_packed_dim(self, dim: int, quant_dtype: str):
         if quant_dtype in OCP_MX_UNPACKED_DTYPES:
@@ -152,6 +206,39 @@ class QuarkOCP_MX(QuarkScheme):
         return 70
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.use_mxfp6_sm120:
+            assert self.input_size_per_partition is not None
+            assert self.padded_input_size_per_partition is not None
+            if self.padded_input_size_per_partition != self.input_size_per_partition:
+                packed_features = self.padded_input_size_per_partition * 3 // 4
+                padded_weight = torch.zeros(
+                    (layer.weight.shape[0], packed_features),
+                    dtype=layer.weight.dtype,
+                    device=layer.weight.device,
+                )
+                padded_weight[:, : layer.weight.shape[1]] = layer.weight.data
+                layer.weight = torch.nn.Parameter(padded_weight, requires_grad=False)
+
+                padded_scale = torch.full(
+                    (
+                        layer.weight_scale.shape[0],
+                        self.padded_input_size_per_partition // OCP_MX_BLOCK_SIZE,
+                    ),
+                    127,
+                    dtype=layer.weight_scale.dtype,
+                    device=layer.weight_scale.device,
+                )
+                padded_scale[:, : layer.weight_scale.shape[1]] = layer.weight_scale.data
+                layer.weight_scale = torch.nn.Parameter(
+                    padded_scale, requires_grad=False
+                )
+
+            layer.weight_scale = torch.nn.Parameter(
+                pack_mxfp6_sm120_scales(layer.weight_scale.data),
+                requires_grad=False,
+            )
+            return
+
         self.ocp_mx_linear.process_weights_after_loading(layer)
 
     def create_weights(
@@ -207,6 +294,36 @@ class QuarkOCP_MX(QuarkScheme):
         else:
             output_size_per_partition = sum(output_partition_sizes)
             layer.logical_widths = output_partition_sizes
+            self.output_size_per_partition = output_size_per_partition
+            self.input_size_per_partition = input_size_per_partition
+            self.padded_input_size_per_partition = input_size_per_partition
+
+            if self.use_mxfp6_sm120 and not self._is_mxfp6_sm120_problem_supported(
+                output_size_per_partition, input_size_per_partition
+            ):
+                if (
+                    output_size_per_partition % 8 == 0
+                    and input_size_per_partition % OCP_MX_BLOCK_SIZE == 0
+                ):
+                    self.padded_input_size_per_partition = (
+                        (input_size_per_partition + 127) // 128 * 128
+                    )
+                    logger.info_once(
+                        "Padding an mxfp6-sm120 dense partition from K=%d "
+                        "to K=%d for native W6A8 execution.",
+                        input_size_per_partition,
+                        self.padded_input_size_per_partition,
+                    )
+                else:
+                    self.use_mxfp6_sm120 = False
+                    self.emulate = True
+                    logger.warning_once(
+                        "mxfp6-sm120 requires N to be divisible by 8 and K "
+                        "to be divisible by 32, but a partition has N=%d and "
+                        "K=%d. Falling back to MXFP6 emulation for that layer.",
+                        output_size_per_partition,
+                        input_size_per_partition,
+                    )
 
             # WEIGHT
             weight = PackedvLLMParameter(
@@ -236,6 +353,13 @@ class QuarkOCP_MX(QuarkScheme):
             )
             layer.register_parameter("weight_scale", weight_scale)
 
+        # The SM120 W6A8 path is implemented directly in apply_weights.  Do
+        # not construct the generic MXFP6 kernel here: it is an emulation
+        # fallback and its selection log would incorrectly suggest that the
+        # native path is being used through that kernel.
+        if self.use_mxfp6_sm120:
+            return
+
         if self.weight_quant_key == kMxfp4Static:
             self.ocp_mx_linear = init_mxfp4_linear_kernel(
                 activation_quant_key=self.activation_quant_key,
@@ -264,4 +388,32 @@ class QuarkOCP_MX(QuarkScheme):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.use_mxfp6_sm120:
+            assert self.output_size_per_partition is not None
+            assert self.input_size_per_partition is not None
+            assert self.padded_input_size_per_partition is not None
+            output_shape = (*x.shape[:-1], self.output_size_per_partition)
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+            if self.padded_input_size_per_partition != self.input_size_per_partition:
+                x_2d = F.pad(
+                    x_2d,
+                    (
+                        0,
+                        self.padded_input_size_per_partition
+                        - self.input_size_per_partition,
+                    ),
+                )
+            quantized_x, input_scale = mxfp6_sm120_quantize_mxfp8_packed(x_2d)
+            y = mxfp6_sm120_gemm(
+                quantized_x,
+                input_scale,
+                layer.weight,
+                layer.weight_scale,
+                self.output_size_per_partition,
+                x.dtype,
+            ).reshape(output_shape)
+            if bias is not None:
+                y = y + bias
+            return y
+
         return self.ocp_mx_linear.apply_weights(layer, x, bias)

@@ -36,6 +36,7 @@ from vllm.v1.attention.backends.utils import (
     compute_causal_conv1d_metadata,
     split_decodes_and_prefills,
 )
+from vllm.v1.attention.ops.mamba_state_indices import get_aligned_mamba_block_table
 from vllm.v1.kv_cache_interface import MambaSpec
 
 if TYPE_CHECKING:
@@ -47,6 +48,17 @@ if TYPE_CHECKING:
 @cache
 def _metadata_launch_pdl() -> bool:
     return current_platform.is_arch_support_pdl()
+
+
+def _mamba_get_block_table_tensor(
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    kv_cache_spec: MambaSpec,
+    mamba_cache_mode: str,
+) -> torch.Tensor:
+    if mamba_cache_mode in ("all", "none"):
+        return block_table
+    return get_aligned_mamba_block_table(block_table, seq_lens, kv_cache_spec)
 
 
 @triton.jit(do_not_specialize=["num_spec_decodes", "batch_size"])

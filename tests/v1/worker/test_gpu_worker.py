@@ -13,7 +13,10 @@ from tests.utils import create_new_process_for_each_test
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker import gpu_worker, startup_plan
-from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
+from vllm.v1.worker.gpu_worker import (
+    _get_cudagraph_memory_reservation,
+    maybe_rocm_profiling_fallback,
+)
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
@@ -927,3 +930,23 @@ def test_discarding_the_kv_cache_releases_an_extensible_one(
     assert log == ["release", "pool"]
     Worker.discard(worker, ("weights",))
     assert log == ["release", "pool", "pool"]
+
+
+@pytest.mark.parametrize(
+    ("estimate", "init_free", "requested", "from_requested", "from_unrequested"),
+    [
+        (0, 10, 9, 0, 0),
+        (1, 10, 9, 0, 1),
+        (2, 10, 9, 1, 1),
+        (2, 9, 9, 2, 0),
+        (2, 8, 9, 2, 0),
+        (-1, 10, 9, 0, 0),
+    ],
+)
+def test_cudagraph_memory_reservation_uses_unrequested_headroom(
+    estimate, init_free, requested, from_requested, from_unrequested
+):
+    assert _get_cudagraph_memory_reservation(estimate, init_free, requested) == (
+        from_requested,
+        from_unrequested,
+    )

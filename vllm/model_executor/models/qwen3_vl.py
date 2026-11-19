@@ -869,6 +869,13 @@ class Qwen3_VisionTransformer(nn.Module):
         *,
         encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        if x.dtype == torch.uint8 and hasattr(self, "_pixel_normalization_lut"):
+            from vllm.mach.mxfp6.qwen35_08b_kernels import normalize_pixels
+
+            x = normalize_pixels(
+                x.to(device=self.device, non_blocking=True),
+                self._pixel_normalization_lut,
+            )
         hidden_states = self.input_norm(
             x.to(device=self.device, non_blocking=True), self.dtype
         )
@@ -909,7 +916,18 @@ class Qwen3_VisionTransformer(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        from vllm.config import get_current_vllm_config
+        from vllm.mach.mxfp6.qwen35_08b import (
+            prepare_normalization,
+            prepare_vision,
+        )
+
+        config = get_current_vllm_config()
+        if getattr(config.model_config, "mach_qwen35_08b", False):
+            prepare_normalization(self, config)
+            prepare_vision(self, config)
+        return loaded
 
 
 class Qwen3VLMultiModalDataParser(Qwen2VLMultiModalDataParser):
@@ -2338,12 +2356,21 @@ class Qwen3VLForConditionalGeneration(
         flattened_patch_size = (
             in_channels * temporal_patch_size * patch_size * patch_size
         )
-        dummy_pixel_values = torch.zeros(
-            total_patches,
-            flattened_patch_size,
-            device=device,
-            dtype=self.visual.input_norm.input_dtype or dtype,
-        )
+        if hasattr(self.visual, "_pixel_normalization_lut"):
+            dummy_pixel_values = torch.randint(
+                0,
+                256,
+                (total_patches, flattened_patch_size),
+                device=device,
+                dtype=torch.uint8,
+            )
+        else:
+            dummy_pixel_values = torch.randn(
+                total_patches,
+                flattened_patch_size,
+                device=device,
+                dtype=self.visual.input_norm.input_dtype or dtype,
+            )
 
         # Override max_seqlen with a safe upper bound for capture.
         # max_seqlen.item() gets baked into the CUDA graph (not replayed),

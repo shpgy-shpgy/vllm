@@ -13,6 +13,7 @@ import importlib.util
 import inspect
 import os
 import shutil
+import threading
 from collections.abc import Callable
 from typing import Any, NoReturn
 
@@ -373,6 +374,57 @@ autotune = _lazy_import_wrapper(
     "autotune",
     fallback_fn=lambda *args, **kwargs: contextlib.nullcontext(),
 )
+
+_AUTOTUNE_DELAY_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def autotune_with_torch_cuda_delay(*args, **kwargs):
+    """Run FlashInfer autotuning without its optional TRT-LLM delay JIT.
+
+    Some CUDA toolkit installations provide the runtime libraries but omit
+    compatible cuBLAS development headers. FlashInfer's profiling-only delay
+    kernel then fails to build and every otherwise-valid tactic is discarded.
+    ``torch.cuda._sleep`` provides the same stream delay without a JIT build.
+    """
+    if not has_flashinfer():
+        yield
+        return
+
+    autotuner = _get_submodule("flashinfer.autotuner")
+    if autotuner is None or not hasattr(autotuner, "autotune"):
+        yield
+        return
+
+    autotune_fn = autotuner.autotune
+    implementation_name = getattr(autotune_fn, "__module__", "")
+    implementation = (
+        _get_submodule(implementation_name) if implementation_name else None
+    )
+    delay_owners: list[Any] = []
+    for module in (autotuner, implementation):
+        if (
+            module is not None
+            and hasattr(module, "delay_kernel")
+            and all(module is not owner for owner in delay_owners)
+        ):
+            delay_owners.append(module)
+
+    def torch_delay(microseconds: int) -> None:
+        torch.cuda._sleep(max(1, int(microseconds) * 1000))
+
+    with _AUTOTUNE_DELAY_LOCK:
+        original_delays = [owner.delay_kernel for owner in delay_owners]
+        for owner in delay_owners:
+            owner.delay_kernel = torch_delay
+        try:
+            with autotune_fn(*args, **kwargs):
+                yield
+        finally:
+            for owner, original_delay in zip(
+                delay_owners, original_delays, strict=True
+            ):
+                owner.delay_kernel = original_delay
 
 
 @functools.cache
@@ -738,6 +790,19 @@ def supports_trtllm_attention(is_prefill: bool = False) -> bool:
     return current_platform.is_device_capability_family(100)
 
 
+@functools.cache
+def supports_xqa_attention() -> bool:
+    """Return `True` if FlashInfer XQA decode is supported on this platform."""
+    if envs.VLLM_BATCH_INVARIANT:
+        return False
+    if not current_platform.is_cuda_alike():
+        return False
+    if not has_flashinfer():
+        return False
+    capability = current_platform.get_device_capability()
+    return capability is not None and capability.major in (9, 10, 12)
+
+
 def force_use_trtllm_attention() -> bool | None:
     """This function should only be called during initialization stage when vllm config
     is set.
@@ -760,6 +825,24 @@ def can_use_trtllm_attention(
     return supports_trtllm_attention(is_prefill=is_prefill) and (
         num_qo_heads % num_kv_heads == 0
     )
+
+
+def can_use_xqa_attention(
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> bool:
+    """Check if FlashInfer XQA decode supports this attention shape."""
+    if force_use_trtllm_attention() is False:
+        return False
+    if not supports_xqa_attention():
+        return False
+    if num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+        return False
+    # FlashInfer XQA JIT accepts more head sizes, but verifier tests show D=80
+    # can illegal-address. The pinned FlashInfer version includes the XQA
+    # V-page prefetch fix required for D=256.
+    return head_dim in (64, 128, 256)
 
 
 def use_trtllm_attention(
@@ -855,6 +938,27 @@ def use_trtllm_attention(
     return True
 
 
+# The B12x decode path is intentionally limited to low-M decode shapes.
+# The earlier 32 < M <= 64 experiment slowed the high-batch graph tail;
+# keep the whole high-batch range (including M=48, 56, and 64) on CUTLASS.
+_QWEN35_MXFP8_B12X_MAX_M = 32
+_QWEN35_MXFP8_B12X_SHAPES = frozenset(
+    {
+        (12288, 2560),
+        (2560, 4096),
+        (18432, 2560),
+        (2560, 9216),
+        (10240, 2560),
+    }
+)
+
+
+def _qwen35_mxfp8_backend(m: int, n: int, k: int) -> str:
+    if m <= _QWEN35_MXFP8_B12X_MAX_M and (n, k) in _QWEN35_MXFP8_B12X_SHAPES:
+        return "b12x"
+    return "cutlass"
+
+
 if has_flashinfer():
     from vllm.utils.torch_utils import (
         direct_register_custom_op,
@@ -913,6 +1017,25 @@ if has_flashinfer():
         use_nvfp4: bool = True,
     ) -> torch.Tensor:
         from flashinfer import mm_fp4 as flashinfer_mm_fp4_
+
+        if backend == "b12x-decode":
+            # Keep shape dispatch opaque to Dynamo: prefill and decode share
+            # a compiled graph, but must select their backend at execution time.
+            m, packed_k = A.shape
+            n = B.shape[1]
+            backend = "cutlass"
+            if (
+                use_nvfp4
+                and block_size == 16
+                and not use_8x4_sf_layout
+                and dtype == torch.bfloat16
+                and (
+                    (1 <= m <= 64 and (n, packed_k) == (2048, 1024))
+                    or (16 <= m <= 64 and (n, packed_k) == (2048, 3072))
+                    or (m == 64 and (n, packed_k) in ((12288, 1024), (5120, 1024)))
+                )
+            ):
+                backend = "b12x"
 
         return flashinfer_mm_fp4_(
             A,
@@ -1078,6 +1201,36 @@ if has_flashinfer():
         "flashinfer_nvfp4_quantize", _flashinfer_nvfp4_quantize
     )
 
+    @torch.library.custom_op(
+        "vllm::flashinfer_nvfp4_quantize_128x4",
+        mutates_args=[],
+        device_types="cuda",
+    )
+    def flashinfer_nvfp4_quantize_128x4_op(
+        a: torch.Tensor, a_global_sf: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from flashinfer import SfLayout
+        from flashinfer import nvfp4_quantize as nvfp4_quantize_
+
+        return nvfp4_quantize_(
+            a,
+            a_global_sf,
+            sfLayout=SfLayout.layout_128x4,
+            do_shuffle=False,
+        )
+
+    @torch.library.register_fake("vllm::flashinfer_nvfp4_quantize_128x4")
+    def flashinfer_nvfp4_quantize_128x4_fake(
+        a: torch.Tensor, a_global_sf: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m, n = a.shape
+        rounded_m = cdiv(m, 128) * 128
+        scale_n = cdiv(n // 16, 4) * 4
+        return (
+            torch.empty(m, n // 2, dtype=torch.uint8, device=a.device),
+            torch.empty(rounded_m, scale_n, dtype=torch.uint8, device=a.device),
+        )
+
     def _flashinfer_mxfp8_quantize_8x4(
         a: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1120,6 +1273,20 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_mxfp8 as mm_mxfp8_
 
+        if backend == "qwen35-08b-native":
+            from vllm.mach.mxfp6.qwen35_08b import LLM_SHAPES
+            from vllm.model_executor.kernels.linear.mxfp8.mxfp6_sm120 import (
+                _native_gemm_impl,
+            )
+
+            assert (B.shape[1], A.shape[1]) in LLM_SHAPES
+            assert out_dtype == torch.bfloat16 and not use_8x4_sf_layout
+            return _native_gemm_impl(A, B.t(), A_scale, B_scale)
+        if backend == "b12x-decode":
+            # Dispatch inside the custom op to preserve the dynamic compile range.
+            m, k = A.shape
+            n = B.shape[1]
+            backend = _qwen35_mxfp8_backend(m, n, k)
         return mm_mxfp8_(
             A,
             B,
@@ -1171,7 +1338,7 @@ def flashinfer_scaled_fp4_mm(
     if alpha is None:
         alpha = torch.ones(1, dtype=torch.float32, device=a.device)
 
-    if backend in ("cutlass", "cudnn"):
+    if backend in ("cutlass", "cudnn", "b12x-decode"):
         block_scale_a = block_scale_a.view(torch.uint8)
         block_scale_b = block_scale_b.view(torch.uint8)
 
@@ -1226,6 +1393,15 @@ def flashinfer_quant_nvfp4_8x4_sf_layout(
     a: torch.Tensor, a_global_sf: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return flashinfer_nvfp4_quantize(a, a_global_sf)
+
+
+def flashinfer_nvfp4_quantize_128x4(
+    a: torch.Tensor, a_global_sf: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize NVFP4 with the 128x4 scale layout required by b12x."""
+    if not has_flashinfer():
+        raise RuntimeError("FlashInfer is required for NVFP4 quantization")
+    return torch.ops.vllm.flashinfer_nvfp4_quantize_128x4.default(a, a_global_sf)
 
 
 flashinfer_fp8_blockscale_gemm = _lazy_import_wrapper(
@@ -1348,6 +1524,7 @@ __all__ = [
     "flashinfer_recurrent_kda",
     "flashinfer_fused_kda_decode",
     "autotune",
+    "autotune_with_torch_cuda_delay",
     "has_flashinfer_moe",
     "has_flashinfer_autotune_v2",
     "has_flashinfer_comm",
@@ -1364,12 +1541,15 @@ __all__ = [
     "has_flashinfer_fp8_blockscale_gemm",
     "has_nvidia_artifactory",
     "supports_trtllm_attention",
+    "supports_xqa_attention",
     "can_use_trtllm_attention",
+    "can_use_xqa_attention",
     "use_trtllm_attention",
     "flashinfer_mxfp4_quantize",
     "flashinfer_scaled_fp4_mm",
     "flashinfer_scaled_fp8_mm",
     "flashinfer_quant_nvfp4_8x4_sf_layout",
+    "flashinfer_nvfp4_quantize_128x4",
     "flashinfer_fp8_blockscale_gemm",
     "should_use_flashinfer_for_blockscale_fp8_gemm",
     "is_flashinfer_fp8_blockscale_gemm_supported",

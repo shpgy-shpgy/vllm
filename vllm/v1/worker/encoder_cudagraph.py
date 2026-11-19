@@ -563,6 +563,17 @@ class EncoderCudaGraphManager:
             path,
         )
 
+        # A processor override can switch raw pixels to normalized floating
+        # inputs. Casting into a captured uint8 buffer would corrupt them.
+        if any(
+            src.dtype != graph_meta.input_buffers[key].dtype
+            for key, src in replay.values.items()
+            if src is not None and key in graph_meta.input_buffers
+        ):
+            self.graph_misses += num_items
+            with torch.inference_mode():
+                return self.model.encoder_eager_forward(mm_kwargs, path=path)
+
         # Copy replay values into the buffers recorded for this path.
         shared_keys = self._shared_input_keys.get((path, graph_meta.axis_keys), ())
         for key, buf in graph_meta.input_buffers.items():

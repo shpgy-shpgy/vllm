@@ -10,6 +10,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
@@ -39,6 +40,38 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
 from vllm.v1.worker.utils import AttentionGroup
+
+
+@triton.jit(do_not_specialize=["num_requests"])
+def _gather_three_gdn_state_indices(
+    table0,
+    table1,
+    table2,
+    seq_lens,
+    out0,
+    out1,
+    out2,
+    row_stride0: tl.constexpr,
+    row_stride1: tl.constexpr,
+    row_stride2: tl.constexpr,
+    col_stride0: tl.constexpr,
+    col_stride1: tl.constexpr,
+    col_stride2: tl.constexpr,
+    seq_stride: tl.constexpr,
+    num_requests,
+    CACHE_BLOCK_SIZE: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    valid = rows < num_requests
+    lengths = tl.load(seq_lens + rows * seq_stride, mask=valid, other=1)
+    cols = tl.maximum((lengths - 1) // CACHE_BLOCK_SIZE, 0)
+    value0 = tl.load(table0 + rows * row_stride0 + cols * col_stride0, mask=valid)
+    value1 = tl.load(table1 + rows * row_stride1 + cols * col_stride1, mask=valid)
+    value2 = tl.load(table2 + rows * row_stride2 + cols * col_stride2, mask=valid)
+    tl.store(out0 + rows, value0, mask=valid)
+    tl.store(out1 + rows, value1, mask=valid)
+    tl.store(out2 + rows, value2, mask=valid)
 
 
 @dataclass
@@ -101,6 +134,26 @@ class MambaHybridModelState(DefaultModelState):
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
             )
+        model_config = vllm_config.model_config
+        quant_config = getattr(model_config.hf_config, "quantization_config", None)
+        model_type = getattr(model_config.hf_config, "model_type", None)
+        hidden_size = getattr(model_config.hf_text_config, "hidden_size", None)
+        self._gdn_index_fusion_supported = (
+            self._align_mode
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and vllm_config.num_speculative_tokens == 0
+            and (
+                (model_type in ("qwen3_5", "qwen3_5_text") and hidden_size == 1024)
+                or (
+                    model_type == "qwen3_5"
+                    and hidden_size == 2048
+                    and isinstance(quant_config, dict)
+                    and quant_config.get("format") == "nvfp4-pack-quantized"
+                )
+            )
+        )
+        self._gdn_index_fusion_enabled = self._gdn_index_fusion_supported
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
@@ -140,6 +193,11 @@ class MambaHybridModelState(DefaultModelState):
     ) -> tuple[list[int], MambaSpec]:
         if self._mamba_spec is None:
             mamba_groups = get_mamba_groups(kv_cache_config)
+            # Shared GDN metadata calls update_block_table() during capture
+            # and replay. It needs each group's aligned index view.
+            if any(len(ids) > 1 for ids in mamba_groups.values()):
+                self._gdn_index_fusion_supported = False
+                self._gdn_index_fusion_enabled = False
             mamba_spec = next(iter(mamba_groups))
             assert all(
                 spec.block_size == mamba_spec.block_size
@@ -284,8 +342,11 @@ class MambaHybridModelState(DefaultModelState):
             # A prompt tail the scheduler padded with placeholder drafts must run
             # as a spec-decode row: the prefill kernels can't roll them back.
             is_prefilling_np = is_prefilling_np & ~input_batch.prefill_runs_as_decode_np
-        is_prefilling = torch.zeros(num_reqs, dtype=torch.bool, device="cpu")
-        is_prefilling[: input_batch.num_reqs] = torch.from_numpy(is_prefilling_np)
+        is_prefilling = torch.from_numpy(is_prefilling_np)
+        if num_reqs > input_batch.num_reqs:
+            is_prefilling = torch.nn.functional.pad(
+                is_prefilling, (0, num_reqs - input_batch.num_reqs)
+            )
         # During CUDAGraph capture, num_decode_draft_tokens_cpu and num_accepted_tokens
         # are created by attn_metadata_builder.build_for_cudagraph_capture, so we only
         # compute them during actual (non-capture) forward execution.
@@ -321,12 +382,35 @@ class MambaHybridModelState(DefaultModelState):
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
         if self._align_mode:
-            mamba_group_ids, _ = self._get_mamba_group_info(kv_cache_config)
+            mamba_group_ids, mamba_spec = self._get_mamba_group_info(kv_cache_config)
             aligned_index_builders = []
+            gdn_index_builders = []
+            gdn_decode_layout = (
+                self._gdn_index_fusion_enabled
+                and input_batch.num_reqs > 0
+                and input_batch.num_tokens == input_batch.num_reqs
+                and max_query_len == 1
+            )
+            fuse_gdn_indices = (
+                gdn_decode_layout
+                and not for_capture
+                and cudagraph_mode == CUDAGraphMode.FULL
+                and not input_batch.has_prefill
+            )
+            # Compile the gather during graph setup rather than the first request.
+            warmup_gdn_indices = gdn_decode_layout and for_capture
             for group_idx, group_id in enumerate(mamba_group_ids):
                 for group in attn_groups[group_id]:
                     builder = group.get_metadata_builder(0)
-                    if hasattr(builder, "mamba_aligned_state_indices"):
+                    if (
+                        self._gdn_index_fusion_supported
+                        and type(builder) is GDNAttentionMetadataBuilder
+                    ):
+                        builder._precomputed_aligned_state_indices = None
+                        builder._precomputed_aligned_indices_direct = False
+                        if fuse_gdn_indices or warmup_gdn_indices:
+                            gdn_index_builders.append((group_idx, builder))
+                    elif hasattr(builder, "mamba_aligned_state_indices"):
                         aligned_index_builders.append((group_idx, builder))
             if aligned_index_builders:
                 assert self._mamba_ctx is not None
@@ -335,6 +419,38 @@ class MambaHybridModelState(DefaultModelState):
                 )
                 for group_idx, builder in aligned_index_builders:
                     builder.mamba_aligned_state_indices = all_group_indices[group_idx]
+            if (
+                len(gdn_index_builders) == 3
+                and mamba_spec.num_speculative_blocks == 0
+                and len({idx for idx, _ in gdn_index_builders}) == 3
+                and len({id(b) for _, b in gdn_index_builders}) == 3
+                and all(
+                    b.non_spec_state_indices_tensor.numel() >= num_reqs
+                    for _, b in gdn_index_builders
+                )
+            ):
+                tables = [
+                    block_tables[mamba_group_ids[i]] for i, _ in gdn_index_builders
+                ]
+                builders = [b for _, b in gdn_index_builders]
+                _gather_three_gdn_state_indices[(triton.cdiv(num_reqs, 32),)](
+                    *tables,
+                    input_batch.seq_lens,
+                    *(b.non_spec_state_indices_tensor for b in builders),
+                    *(table.stride(0) for table in tables),
+                    *(table.stride(1) for table in tables),
+                    input_batch.seq_lens.stride(0),
+                    num_reqs,
+                    CACHE_BLOCK_SIZE=mamba_spec.block_size,
+                    BLOCK_ROWS=32,
+                    num_warps=1,
+                )
+                if fuse_gdn_indices:
+                    for builder in builders:
+                        builder._precomputed_aligned_state_indices = (
+                            builder.non_spec_state_indices_tensor[:num_reqs, None]
+                        )
+                        builder._precomputed_aligned_indices_direct = True
 
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,

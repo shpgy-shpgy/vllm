@@ -934,6 +934,14 @@ class MambaSpecDecodeGPUContext:
         )
         replayssm_groups: list[tuple[list[Any], MambaSpec, torch.Tensor]] = []
         has_baseline_layer = False
+        state_base_addrs: list[int] = []
+        state_block_strides: list[int] = []
+        state_elem_sizes: list[int] = []
+        state_inner_sizes: list[int] = []
+        state_conv_widths: list[int] = []
+        state_group_indices: list[int] = []
+        state_dim_row_count: list[int] = []
+        state_dim_row_stride: list[int] = []
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             mixers: list[Any] = []
@@ -963,23 +971,14 @@ class MambaSpecDecodeGPUContext:
                     )
                 for state_type_idx, copy_func in enumerate(state_copy_funcs):
                     state = kv_caches[state_type_idx]
-                    # Base address
-                    self.state_base_addrs[idx] = _reinterpret_u64_as_i64(
-                        state.data_ptr()
+                    elem_size = state.element_size()
+                    block_stride_elems = (
+                        state.stride(0) if state.dim() > 1 else state.numel()
                     )
-
-                    # Block stride (bytes between consecutive blocks)
-                    # state shape: [num_blocks, ...], stride(0) = elements per block
-                    if state.dim() > 1:
-                        block_stride_elems = state.stride(0)
-                    else:
-                        block_stride_elems = state.numel()
-                    self.state_block_strides[idx] = (
-                        block_stride_elems * state.element_size()
-                    )
-
-                    # Element size
-                    self.state_elem_sizes[idx] = state.element_size()
+                    conv_width = 0
+                    inner_size = 1
+                    dim_row_count = 0
+                    dim_row_stride = 0
 
                     assert (
                         copy_func is get_conv_copy_spec
@@ -992,27 +991,17 @@ class MambaSpecDecodeGPUContext:
                                 f"shape {tuple(state.shape)}"
                             )
                         if is_conv_state_dim_first():
-                            # DS layout: state_len is the slide axis.
-                            self.state_conv_widths[idx] = state.size(2)
-                            self.state_inner_sizes[idx] = 1
-                            self.state_dim_row_count[idx] = state.size(1)
-                            self.state_dim_row_stride[idx] = (
-                                state.stride(1) * state.element_size()
-                            )
+                            conv_width = state.size(2)
+                            dim_row_count = state.size(1)
+                            dim_row_stride = state.stride(1) * elem_size
                         else:
-                            # SD layout: dim is contiguous.
-                            self.state_conv_widths[idx] = state.size(1)
-                            self.state_inner_sizes[idx] = state.stride(1)
+                            conv_width = state.size(1)
+                            inner_size = state.stride(1)
                     else:
-                        # Temporal state: inner_size = natural elements per
-                        # block (prod of inner dims).  The kernel uses this
-                        # to compute copy_size = inner_size * elem_size,
-                        # which gives the correct byte count even when the
-                        # state tensor is as_strided with padded page strides
-                        # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = 0
-                        self.state_inner_sizes[idx] = (
-                            state[0].numel() if state.dim() > 1 else 1
+                        # Use the natural block size rather than the padded page
+                        # stride. Avoid state[0], which enters Tensor indexing.
+                        inner_size = (
+                            state.numel() // state.size(0) if state.dim() > 1 else 1
                         )
                         # Temporal copies vectorize with uint64 loads/stores.
                         # The kernel's head/tail handles misalignment for
@@ -1037,7 +1026,14 @@ class MambaSpecDecodeGPUContext:
                                 block_stride_bytes,
                             )
 
-                    self.state_group_indices[idx] = group_local_idx
+                    state_base_addrs.append(_reinterpret_u64_as_i64(state.data_ptr()))
+                    state_block_strides.append(block_stride_elems * elem_size)
+                    state_elem_sizes.append(elem_size)
+                    state_inner_sizes.append(inner_size)
+                    state_conv_widths.append(conv_width)
+                    state_dim_row_count.append(dim_row_count)
+                    state_dim_row_stride.append(dim_row_stride)
+                    state_group_indices.append(group_local_idx)
                     idx += 1
 
             if mixers:
@@ -1056,6 +1052,21 @@ class MambaSpecDecodeGPUContext:
             raise ValueError(
                 "mixed FlashInfer ReplaySSM and baseline Mamba layers are unsupported"
             )
+        metadata = (
+            (self.state_base_addrs, state_base_addrs),
+            (self.state_block_strides, state_block_strides),
+            (self.state_elem_sizes, state_elem_sizes),
+            (self.state_inner_sizes, state_inner_sizes),
+            (self.state_conv_widths, state_conv_widths),
+            (self.state_group_indices, state_group_indices),
+            (self.state_dim_row_count, state_dim_row_count),
+            (self.state_dim_row_stride, state_dim_row_stride),
+        )
+        # Upload each static metadata array once. Scalar assignment to CUDA
+        # tensors emits one H2D operation per layer/state and creates a visible
+        # launch gap on large hybrid MoE models.
+        for dst, values in metadata:
+            dst.copy_(torch.tensor(values, dtype=dst.dtype))
 
         # Cache per-group block-table base addresses and per-request stride.
         # `block_tables[i]` is the persistent 2D int32 block-table tensor for
@@ -1126,7 +1137,7 @@ class MambaSpecDecodeGPUContext:
         state_idx_gpu: torch.Tensor,
         src_col_gpu: torch.Tensor,
         token_bias_gpu: torch.Tensor,
-        idx_mapping: torch.Tensor | None,
+        idx_mapping: torch.Tensor | None = None,
     ) -> None:
         """Pre-copy each request's previous running block into its new window
         block before the forward pass (align boundary migration).

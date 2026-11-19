@@ -8,14 +8,16 @@ into a ``GemmaRMSNorm`` that adds the residual and normalizes. flashinfer ships 
 kernel that fuses all-reduce + residual-add + RMSNorm into a single launch; this
 helper drives it directly (no torch.compile pass) for models that run eager.
 
-Scope: attention output only, no quantization. When the flashinfer fast path is
-not applicable (TP==1, flashinfer/NVSwitch unavailable, unsupported dtype, or an
+Scope: row-parallel outputs followed by GemmaRMSNorm, without activation
+quantization. When the flashinfer fast path is not applicable (TP==1,
+workspace unavailable, unsupported dtype, or an
 oversize batch) it falls back to ``all_reduce`` + ``GemmaRMSNorm``, which is
 numerically identical to the unfused model path.
 """
 
 import torch
 
+from vllm import envs
 from vllm.distributed.communication_op import tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
@@ -87,7 +89,7 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
         return False, 0
 
     # Lazily create / fetch the (globally cached) workspace; returns None on
-    # GPUs without NVSwitch, in which case we fall back gracefully.
+    # unsupported backends/topologies, in which case we fall back gracefully.
     workspace = get_fi_ar_workspace(
         world_size=tp_size,
         rank=get_tensor_model_parallel_rank(),
@@ -148,6 +150,15 @@ def fused_allreduce_gemma_rms_norm(
     Returns ``(normed_output, new_residual)``, equivalent to
     ``norm(all_reduce(hidden_states), residual)``.
     """
+    use_mach_compiled_ar_norm = envs.VLLM_QWEN3_5_FUSED_AR_NORM
+    if torch.compiler.is_compiling() and use_mach_compiled_ar_norm:
+        from vllm.mach.mxfp6.compiled_ar_norm import (
+            compiled_allreduce_gemma_rms_norm,
+        )
+
+        return compiled_allreduce_gemma_rms_norm(
+            hidden_states, residual, norm.weight, norm.variance_epsilon
+        )
     tp_size = get_tensor_model_parallel_world_size()
     if tp_size == 1:
         # No all-reduce needed; identical to the unfused path.
@@ -156,6 +167,13 @@ def fused_allreduce_gemma_rms_norm(
     ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
     if ok:
         norm_out = torch.empty_like(hidden_states)
+        if envs.VLLM_SM120_LOSSLESS_PREFILL:
+            from vllm.mach.mxfp6.sm120_lossless_prefill import try_lossless_prefill
+
+            if try_lossless_prefill(
+                hidden_states, residual, norm, norm_out, tp_size, max_token_num
+            ):
+                return norm_out, hidden_states
         # With norm_out provided, the kernel writes the new residual
         # (all_reduce(hidden_states) + residual) into the hidden_states buffer
         # and the normalized result into norm_out, leaving `residual` untouched.

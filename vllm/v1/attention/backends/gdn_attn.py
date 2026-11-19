@@ -26,7 +26,6 @@ from vllm.v1.attention.backends.utils import (
     NULL_BLOCK_ID,
     compute_causal_conv1d_metadata,
     mamba_get_block_table_tensor,
-    split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
@@ -68,6 +67,8 @@ class GDNFlashInferCheckpointPlan:
     every_n_tokens: int
     num_checkpoints: int
     cu_starts: torch.Tensor
+    # Offsets into the original conv input, including any leading decode tokens.
+    export_query_start_loc: torch.Tensor
     # Per checkpoint row, its state among the ``num_checkpoints`` emitted.
     rows: torch.Tensor
 
@@ -168,6 +169,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         self.checkpoint_builder = MambaPrefillCheckpointBuilder(
             vllm_config, kv_cache_spec
         )
+        self.kv_cache_spec = kv_cache_spec
+        self._precomputed_aligned_state_indices: torch.Tensor | None = None
+        self._precomputed_aligned_indices_direct = False
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             _resolve_gdn_prefill_backend,
         )
@@ -193,6 +197,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.num_spec = 0
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
+        # Autoregressive draft steps use the ordinary one-token decode path.
+        # With no prefix cache and no ReplaySSM, all GDN metadata consumed by
+        # that path is either a live runner buffer view or a stable state-index
+        # buffer, so it can be reused while draft positions advance.
+        self.supports_draft_decode_metadata_update = (
+            vllm_config.cache_config.mamba_cache_mode == "none"
+            and not vllm_config.cache_config.use_replayssm
+        )
 
         self.use_full_cuda_graph: bool = (
             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
@@ -234,6 +246,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         )
         self.spec_token_indx: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs * (self.num_spec + 1),),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.spec_token_arange: torch.Tensor = torch.arange(
+            self.decode_cudagraph_max_bs * (self.num_spec + 1),
             dtype=torch.int32,
             device=device,
         )
@@ -339,16 +356,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         query_start_loc = m.query_start_loc
         query_start_loc_cpu = m.query_start_loc_cpu
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
-        aligned_state_indices = getattr(self, "mamba_aligned_state_indices", None)
-        if aligned_state_indices is not None:
-            block_table_tensor = aligned_state_indices[: m.num_reqs]
-        else:
+        block_table_tensor = self._precomputed_aligned_state_indices
+        direct_aligned_indices = False
+        if block_table_tensor is None:
+            block_table_tensor = getattr(self, "mamba_aligned_state_indices", None)
+        if block_table_tensor is None:
             block_table_tensor = mamba_get_block_table_tensor(
                 m.block_table_tensor,
                 m.seq_lens,
                 self.kv_cache_spec,
                 self.vllm_config.cache_config.mamba_cache_mode,
             )
+        else:
+            direct_aligned_indices = self._precomputed_aligned_indices_direct
+            self._precomputed_aligned_state_indices = None
+            self._precomputed_aligned_indices_direct = False
 
         uniform_spec_sequence_length = None
         spec_sequence_masks_cpu: torch.Tensor | None = None
@@ -371,34 +393,52 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         if spec_sequence_masks is None:
-            # V2 already excludes prefills from full decode graphs via
-            # has_prefill. Classify first chunks as prefills to mask recycled
-            # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
-            query_lens_cpu = query_start_loc_cpu.diff()
-            no_prior_state = (query_lens_cpu > 0) & (
-                m.seq_lens_cpu_upper_bound <= query_lens_cpu
-            )
-            # Capture batches also have seq_len == query_len, but are not
-            # prefills.
-            if m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
+            is_prefilling = m.is_prefilling
+            # Avoid allocating CPU tensors for the common decode-only batch.
+            # A list is cheaper for small batches; NumPy scales better for larger ones.
+            if m.max_query_len <= 1 and (
+                is_prefilling is None
+                or (
+                    not any(is_prefilling.tolist())
+                    if m.num_reqs <= 64
+                    else not is_prefilling.numpy().any()
+                )
+            ):
+                num_decodes = m.num_reqs
+                num_prefills = 0
+                num_decode_tokens = m.num_actual_tokens
+                num_prefill_tokens = 0
             else:
-                no_prior_state = torch.zeros_like(no_prior_state)
-            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-                split_decodes_and_prefills(
-                    m.replace(is_prefilling=no_prior_state),
-                    decode_threshold=1,
-                    treat_short_extends_as_decodes=False,
-                )
-            )
-            # Exclude trailing padding from both prefill counts.
-            if num_prefills:
-                num_prefills -= int((query_lens_cpu[num_decodes:] == 0).sum())
-                num_prefill_tokens = (
-                    int(query_start_loc_cpu[num_decodes + num_prefills])
-                    - num_decode_tokens
-                )
+                query_starts_np = query_start_loc_cpu.numpy()
+                query_lens_np = query_starts_np[1:] - query_starts_np[:-1]
+                prefill = query_lens_np > 1
+                if is_prefilling is not None:
+                    # Stateless first chunks must not consume recycled state;
+                    # resumed one-token chunks may still use decode kernels.
+                    prefill |= (
+                        (query_lens_np > 0)
+                        & (m.seq_lens_cpu_upper_bound.numpy() <= query_lens_np)
+                        & is_prefilling.numpy()
+                    )
+                if not prefill.any():
+                    num_decodes = m.num_reqs
+                    num_prefills = 0
+                    num_decode_tokens = m.num_actual_tokens
+                    num_prefill_tokens = 0
+                else:
+                    num_decodes = int(prefill.argmax())
+                    # Exclude trailing zero-length graph padding.
+                    num_prefills = (
+                        m.num_reqs
+                        - num_decodes
+                        - int((query_lens_np[num_decodes:] == 0).sum())
+                    )
+                    num_decode_tokens = int(query_starts_np[num_decodes])
+                    num_prefill_tokens = (
+                        int(query_starts_np[num_decodes + num_prefills])
+                        - num_decode_tokens
+                    )
             num_spec_decode_tokens = 0
             spec_token_indx = None
             non_spec_token_indx = None
@@ -450,16 +490,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     num_spec_decodes * (self.num_spec + 1),
                     query_start_loc_cpu[-1].item(),
                 )
-                spec_token_indx = torch.arange(
-                    spec_token_size,
-                    dtype=torch.int32,
-                    device=query_start_loc.device,
-                )
-                non_spec_token_indx = torch.empty(
-                    0, dtype=torch.int32, device=query_start_loc.device
-                )
-                # Padded sequences trail the spec decodes, so slice them off
-                # rather than gather with the host mask (an H2D copy + a kernel).
+                spec_token_indx = self.spec_token_arange[:spec_token_size]
+                non_spec_token_indx = self.non_spec_token_indx[:0]
+                # Spec decode rows are compacted to the front; padded rows are
+                # at the back. Slice instead of CPU-mask indexing to avoid
+                # launching a tiny index kernel for every metadata build.
                 spec_state_indices_tensor = block_table_tensor[
                     :num_spec_decodes, : self.num_spec + 1
                 ]
@@ -551,7 +586,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_query_start_loc_cpu = non_spec_query_start_loc_cpu
                 prefill_state_indices = non_spec_state_indices_tensor
 
-            if self.gdn_prefill_backend == "aiter_flydsl":
+            if self.gdn_prefill_backend == "flashinfer":
+                # FlashInfer uses cu_seqlens but not FLA chunk metadata. Convert
+                # once per batch instead of allocating/copying in every layer.
+                assert prefill_query_start_loc is not None
+                prefill_query_start_loc = prefill_query_start_loc.to(torch.int64)
+            elif self.gdn_prefill_backend == "aiter_flydsl":
                 # AITER carries its own reusable varlen metadata and has no use
                 # for FLA's chunk indices, so it replaces them rather than
                 # extending what _build_chunk_metadata returns.
@@ -592,8 +632,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             has_initial_state = None
 
         checkpoint: MambaPrefillCheckpointMetadata | None = None
+        first_checkpoint_row = 0
         if num_prefills > 0:
-            request_rows = list(range(m.num_reqs))
+            # A peeled one-token decode cannot contain an internal checkpoint.
+            # Keep KDA's checkpoint metadata in its native full-batch layout.
+            if (
+                self.plan_flashinfer_checkpoints
+                and type(self) is GDNAttentionMetadataBuilder
+            ):
+                first_checkpoint_row = num_decodes
+            request_rows = list(range(first_checkpoint_row, m.num_reqs))
             if spec_sequence_masks_cpu is not None:
                 request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
             checkpoint = self.checkpoint_builder.build(m, request_rows)
@@ -610,7 +658,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             plan = async_tensor_h2d(
                 cu_starts + rows, query_start_loc.device, torch.int64
             )
+            assert non_spec_query_start_loc is not None
             flashinfer_checkpoint_plan = GDNFlashInferCheckpointPlan(
+                export_query_start_loc=non_spec_query_start_loc[first_checkpoint_row:],
                 every_n_tokens=every_n_tokens,
                 num_checkpoints=cu_starts[-1],
                 cu_starts=plan[: len(cu_starts)],
@@ -645,17 +695,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_sequence_masks[num_spec_decodes:].fill_(False)
 
             assert non_spec_token_indx is not None and spec_token_indx is not None
-            self.non_spec_token_indx[: non_spec_token_indx.size(0)].copy_(
-                non_spec_token_indx, non_blocking=True
-            )
-            non_spec_token_indx = self.non_spec_token_indx[
-                : non_spec_token_indx.size(0)
-            ]
+            if non_spec_token_indx.numel() > 0:
+                self.non_spec_token_indx[: non_spec_token_indx.size(0)].copy_(
+                    non_spec_token_indx, non_blocking=True
+                )
+                non_spec_token_indx = self.non_spec_token_indx[
+                    : non_spec_token_indx.size(0)
+                ]
 
-            self.spec_token_indx[: spec_token_indx.size(0)].copy_(
-                spec_token_indx, non_blocking=True
-            )
-            spec_token_indx = self.spec_token_indx[: spec_token_indx.size(0)]
+            if spec_token_indx.data_ptr() == self.spec_token_arange.data_ptr():
+                spec_token_indx = self.spec_token_arange[: spec_token_indx.size(0)]
+            else:
+                self.spec_token_indx[: spec_token_indx.size(0)].copy_(
+                    spec_token_indx, non_blocking=True
+                )
+                spec_token_indx = self.spec_token_indx[: spec_token_indx.size(0)]
 
             self.spec_query_start_loc[: num_spec_decodes + 1].copy_(
                 spec_query_start_loc, non_blocking=True
@@ -671,9 +725,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens[num_spec_decodes:].fill_(1)
 
         if self._stage_decode(num_prefills, num_decodes, num_spec_decodes):
-            self.non_spec_state_indices_tensor[:num_decodes].copy_(
-                non_spec_state_indices_tensor, non_blocking=True
-            )
+            # A direct gather has already populated the persistent graph buffer.
+            if not direct_aligned_indices:
+                self.non_spec_state_indices_tensor[:num_decodes].copy_(
+                    non_spec_state_indices_tensor, non_blocking=True
+                )
             non_spec_state_indices_tensor = self.non_spec_state_indices_tensor[
                 :batch_size
             ]
@@ -803,6 +859,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_state_indices=prefill_indices,
             checkpoint=checkpoint,
         )
+
+    def update_draft_decode_metadata(self, metadata: GDNAttentionMetadata) -> None:
+        """Keep ordinary one-token draft metadata live across MTP steps."""
+        if not self.supports_draft_decode_metadata_update:
+            raise NotImplementedError(
+                "GDN draft metadata update requires mamba cache mode 'none'"
+            )
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata

@@ -1299,32 +1299,14 @@ def mamba_get_block_table_tensor(
                output (#requests, 1 + num_speculative_blocks), which are the last
                1 + num_speculative_blocks of each request.
     """
-    if mamba_cache_mode == "none":
+    if mamba_cache_mode in ("all", "none"):
         return block_table
     else:
         assert isinstance(kv_cache_spec, MambaSpec)
-        # The arithmetic here is trivial -- a divide, a clamp, an arange, an
-        # add, a cast and a gather -- but as PyTorch ops it was seven kernel
-        # launches over a (num_reqs,) tensor, which holds a single element in a
-        # one-request decode. One Triton kernel does the same work in one
-        # launch. Zero-length requests in a CUDA graph still clamp to row 0.
-        num_reqs = block_table.shape[0]
+        num_reqs = seq_lens.shape[0]
         n_out = 1 + kv_cache_spec.num_speculative_blocks
-        # The expression this replaced took its row count from `seq_lens` (a
-        # `torch.gather` whose index tensor is built from it), so a mismatch
-        # raised and a cross-device pair raised. Taking `num_reqs` from
-        # `block_table` instead silently changed all of that: with 4 block-table
-        # rows and 2 `seq_lens`, the old code returned 2 correct rows and the new
-        # kernel returns 4, two of them read from memory past the end of
-        # `seq_lens`; a pinned-CPU `seq_lens` with a GPU `block_table` used to
-        # raise and would now be read zero-copy from host memory.
-        #
-        # No in-tree caller does any of that today, but this helper is shared by
-        # gdn_attn, mamba_attn, short_conv_attn and linear_attn. Both are host
-        # metadata, so this costs no synchronisation, and it keeps the CPU
-        # branch below and the GPU kernel agreeing on the same inputs.
-        assert seq_lens.shape[0] == num_reqs, (
-            f"seq_lens has {seq_lens.shape[0]} rows, block_table has {num_reqs}"
+        assert num_reqs <= block_table.shape[0], (
+            f"seq_lens has {num_reqs} rows, block_table has {block_table.shape[0]}"
         )
         assert seq_lens.device == block_table.device, (
             f"seq_lens is on {seq_lens.device}, block_table on {block_table.device}"
@@ -1343,18 +1325,8 @@ def mamba_get_block_table_tensor(
             return torch.gather(
                 block_table, 1, (start_indices.unsqueeze(1) + offsets).to(torch.int64)
             )
-        out = block_table.new_empty((num_reqs, n_out))
-        if num_reqs == 0:
-            return out
-        _mamba_align_block_table_kernel[(num_reqs,)](
-            out,
-            block_table,
-            block_table.stride(0),
-            block_table.stride(1),
-            seq_lens,
-            seq_lens.stride(0),
-            kv_cache_spec.block_size,
-            n_out,
-            BLOCK=triton.next_power_of_2(n_out),
+        from vllm.v1.attention.ops.mamba_state_indices import (
+            get_aligned_mamba_block_table,
         )
-        return out
+
+        return get_aligned_mamba_block_table(block_table, seq_lens, kv_cache_spec)

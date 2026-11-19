@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
 )
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     _prepare_expert_assignment,
+    _triton_moe_sum,
     _weights_host_resident,
     get_moe_configs,
     invoke_fused_moe_triton_kernel,
@@ -545,6 +546,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 B_bias=self.w1_bias,
                 C_is_sorted=use_sorted_a,
+                has_invalid_experts=expert_map is not None,
             )
 
         if lora_context is not None and lora_context.aux_stream is not None:
@@ -706,6 +708,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 block_shape=self.block_shape,
                 B_bias=self.w2_bias,
                 A_is_sorted=use_sorted_a,
+                has_invalid_experts=expert_map is not None,
             )
 
         if lora_context is not None and lora_context.aux_stream is not None:
@@ -779,7 +782,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             # alignment dropped, or the zeros the `-1` blocks wrote.
             ops.moe_sum(input, output, topk_ids, expert_map)
         else:
-            ops.moe_sum(input, output)
+            _triton_moe_sum(input, output)
 
 
 class TritonWNA16Experts(TritonExperts):

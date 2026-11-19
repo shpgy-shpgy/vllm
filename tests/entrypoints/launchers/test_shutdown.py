@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import openai
@@ -29,6 +30,79 @@ _CHILD_CLEANUP_TIMEOUT = 10
 _INFLIGHT_REQUEST_START_TIMEOUT = 5
 _INFLIGHT_REQUEST_POLL_INTERVAL = 0.1
 _ABORT_CLIENT_TIMEOUT = 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "engine", "shutdown", "keep_alive", "raises"),
+    [
+        ("fail", "dead", False, False, True),
+        ("fail", "dead", True, False, False),
+        ("fail", "dead", False, True, False),
+        ("fail", "healthy", False, False, False),
+        ("fail", "none", False, False, False),
+        ("log", "dead", False, False, False),
+    ],
+)
+async def test_api_reports_unexpected_engine_death_in_xid_fail_mode(
+    monkeypatch, mode, engine, shutdown, keep_alive, raises
+):
+    from vllm.entrypoints.launchers import launcher
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda sig, handler: None)
+    monkeypatch.setattr(
+        launcher,
+        "envs",
+        SimpleNamespace(
+            VLLM_XID_MONITOR=mode, VLLM_KEEP_ALIVE_ON_ENGINE_DEATH=keep_alive
+        ),
+    )
+
+    class Config:
+        def __init__(self, app, **kwargs):
+            self.app = app
+
+        def load(self):
+            pass
+
+    class Server:
+        def __init__(self, config):
+            self.app = config.app
+
+        async def serve(self, sockets):
+            # The real FastAPI lifespan removes state during shutdown.
+            del self.app.state
+
+    class ShutdownEvent:
+        def is_set(self):
+            return shutdown
+
+        async def wait(self):
+            await asyncio.Future()
+
+    monkeypatch.setattr(launcher.asyncio, "Event", ShutdownEvent)
+
+    monkeypatch.setattr(launcher.uvicorn, "Config", Config)
+    monkeypatch.setattr(launcher, "NoSignalServer", Server)
+    client = (
+        None
+        if engine == "none"
+        else SimpleNamespace(
+            errored=engine == "dead",
+            is_running=engine != "dead",
+            vllm_config=SimpleNamespace(shutdown_timeout=0),
+            shutdown=lambda timeout: None,
+        )
+    )
+    app = SimpleNamespace(routes=[], state=SimpleNamespace(engine_client=client))
+
+    if raises:
+        with pytest.raises(RuntimeError, match="Engine stopped unexpectedly"):
+            await launcher.serve_http(app, None)
+    else:
+        shutdown_task = await launcher.serve_http(app, None)
+        await shutdown_task
 
 
 def _get_child_pids(parent_pid: int) -> list[int]:

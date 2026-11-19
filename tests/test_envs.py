@@ -42,6 +42,23 @@ def test_nixl_side_channel_host_is_not_compile_factor(
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in envs.compile_factors()
 
 
+def test_mxfp8_silu_switch_changes_aot_cache_key(monkeypatch: pytest.MonkeyPatch):
+    """Disabling a graph fusion must not reload the enabled compiled artifact."""
+    from vllm.compilation.caching import aot_compile_hash_factors
+    from vllm.config import VllmConfig
+
+    config = VllmConfig()
+    monkeypatch.setenv("VLLM_MXFP8_FUSED_SILU", "0")
+    disabled = aot_compile_hash_factors(config)
+    assert envs.compile_factors()["VLLM_MXFP8_FUSED_SILU"] is False
+    monkeypatch.setenv("VLLM_MXFP8_FUSED_SILU", "1")
+    enabled = aot_compile_hash_factors(config)
+    assert envs.compile_factors()["VLLM_MXFP8_FUSED_SILU"] is True
+    assert disabled != enabled
+    monkeypatch.delenv("VLLM_MXFP8_FUSED_SILU")
+    assert aot_compile_hash_factors(config) == enabled
+
+
 def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_API_KEY", "sk-super-secret")
 
@@ -310,6 +327,16 @@ def test_gdn_decode_kernel_env(monkeypatch: pytest.MonkeyPatch):
             env_func()
 
 
+def test_gdn_mtp_reset_pool_cache_env(monkeypatch: pytest.MonkeyPatch):
+    env_func = environment_variables["VLLM_GDN_MTP_RESET_POOL_CACHE"]
+    monkeypatch.delenv("VLLM_GDN_MTP_RESET_POOL_CACHE", raising=False)
+    assert env_func() is True
+    monkeypatch.setenv("VLLM_GDN_MTP_RESET_POOL_CACHE", "1")
+    assert env_func() is True
+    monkeypatch.setenv("VLLM_GDN_MTP_RESET_POOL_CACHE", "0")
+    assert env_func() is False
+
+
 class TestEnvListWithChoices:
     """Test cases for env_list_with_choices function."""
 
@@ -573,6 +600,27 @@ class TestVllmConfigureLogging:
 
             with pytest.raises(ValueError, match="invalid literal for int"):
                 _ = envs.VLLM_CONFIGURE_LOGGING
+
+
+def test_disabled_mach_adapters_preserve_baseline_compile_factors(monkeypatch):
+    names = {
+        name
+        for name in envs.environment_variables
+        if name.startswith(("VLLM_MACH_", "VLLM_SM120_OWNER_", "VLLM_SM120_LOSSLESS_"))
+        or name == "VLLM_QWEN3_5_FP16_SSM"
+    }
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    baseline = envs.compile_factors()
+    assert names.isdisjoint(baseline)
+    monkeypatch.setenv("VLLM_MACH_GDN_REQUIRE_PRECOMPILED", "1")
+    assert envs.compile_factors() == baseline
+    monkeypatch.setenv("VLLM_MACH_GDN_PERSISTENT", "1")
+    enabled = envs.compile_factors()
+    assert enabled["VLLM_MACH_GDN_PERSISTENT"] is True
+    assert {k: v for k, v in enabled.items() if k not in names} == baseline
+    monkeypatch.setenv("VLLM_MACH_GDN_PERSISTENT", "0")
+    assert envs.compile_factors() == baseline
 
 
 class TestVllmMaxNSequences:

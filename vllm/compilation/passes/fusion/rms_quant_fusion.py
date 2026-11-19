@@ -12,6 +12,10 @@ from torch._ops import OpOverload
 import vllm.ir.ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    fused_add_rms_norm_mxfp8_quant,
+    mxfp8_e4m3_quantize,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -769,6 +773,43 @@ class FusedAddRMSNormNvfp4QuantPattern:
         )
 
 
+class FusedAddRMSNormMXFP8QuantPattern:
+    """Fuse residual-add RMSNorm with swizzled MXFP8 quantization."""
+
+    def __init__(self, epsilon: float) -> None:
+        self.epsilon = epsilon
+
+    def register(self, pm_pass: PatternMatcherPass) -> None:
+        def pattern(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            output, residual_output = vllm.ir.ops.fused_add_rms_norm(
+                input, residual, weight, self.epsilon
+            )
+            quantized, scale = mxfp8_e4m3_quantize(output, is_sf_swizzled_layout=True)
+            return quantized, residual_output, scale
+
+        def replacement(
+            input: torch.Tensor,
+            weight: torch.Tensor,
+            residual: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            quantized, scale, residual_output = fused_add_rms_norm_mxfp8_quant(
+                input, residual, weight, self.epsilon
+            )
+            return quantized, residual_output, scale
+
+        pm.register_replacement(
+            pattern,
+            replacement,
+            [empty_bf16(5, 128), empty_bf16(128), empty_bf16(5, 128)],
+            pm.fwd_only,
+            pm_pass,
+        )
+
+
 class RMSNormQuantFusionPass(VllmPatternMatcherPass):
     """This pass fuses rms_norm & quant custom ops into a fused rms_norm_quant op.
     It also supports fused_add_rms_norm.
@@ -792,6 +833,8 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
                     FusedAddRMSNormNvfp4QuantPattern(
                         epsilon, is_sf_swizzled_layout
                     ).register(self.patterns)
+            if current_platform.is_device_capability(120):
+                FusedAddRMSNormMXFP8QuantPattern(epsilon).register(self.patterns)
 
             # Fuse fused_add_rms_norm + static fp8 quant
             FusedAddRMSNormStaticQuantPattern(epsilon, FP8_DTYPE).register(
@@ -852,4 +895,5 @@ class RMSNormQuantFusionPass(VllmPatternMatcherPass):
             FusedAddRMSNormDynamicQuantPattern,
             FusedAddRMSNormGroupQuantPattern,
             FusedAddRMSNormNvfp4QuantPattern,
+            FusedAddRMSNormMXFP8QuantPattern,
         )
