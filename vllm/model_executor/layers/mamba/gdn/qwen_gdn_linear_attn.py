@@ -515,22 +515,26 @@ def fi_chunk_gated_delta_rule(
     use_cp: Literal["auto"] | bool = "auto",
     output: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
+    prepared_inputs: bool = False,
 ):
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
 
+    if prepared_inputs and use_qk_l2norm_in_kernel:
+        raise ValueError("Prepared GDN inputs must already be normalized")
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q)
         k = l2norm_fwd(k)
 
     # use flashinfer implementation
-    q = q.squeeze(0).contiguous()
-    k = k.squeeze(0).contiguous()
-    v = v.squeeze(0).contiguous()
+    if not prepared_inputs:
+        q = q.squeeze(0).contiguous()
+        k = k.squeeze(0).contiguous()
+        v = v.squeeze(0).contiguous()
 
-    g = g.squeeze(0).contiguous()
-    beta = beta.squeeze(0).contiguous()
+        g = g.squeeze(0).contiguous()
+        beta = beta.squeeze(0).contiguous()
     # Indexed SM120 prefill reads and writes the BF16 cache directly.
     fi_state = (
         initial_state if state_indices is not None else initial_state.to(torch.float32)
@@ -540,8 +544,8 @@ def fi_chunk_gated_delta_rule(
         if state_indices is not None
         else {}
     )
-    fi_g = g.to(torch.float32)
-    fi_beta = beta.to(torch.float32)
+    fi_g = g if prepared_inputs else g.to(torch.float32)
+    fi_beta = beta if prepared_inputs else beta.to(torch.float32)
     # cu_seqlens goes through as is: FlashInfer accepts int32 and int64.
     result = chunk_gated_delta_rule_fi(
         q=q,
@@ -2203,13 +2207,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_prefill = a_non_spec
                 b_prefill = b_non_spec
 
-            (
-                query_non_spec,
-                key_non_spec,
-                value_non_spec,
-                g_non_spec,
-                beta_non_spec,
-            ) = fused_post_conv_prep(
+            prefill_scratch = (
+                attn_metadata.prefill_scratch
+                if self.gdn_prefill_backend == "flashinfer"
+                else None
+            )
+            scratch_key: tuple[object, ...] = ()
+            scratch_buffers = None
+            if prefill_scratch is not None:
+                scratch_key = (
+                    conv_output_prefill.shape[0],
+                    self.num_k_heads // self.tp_size,
+                    self.A_log.shape[0],
+                    self.head_k_dim,
+                    self.head_v_dim,
+                    conv_output_prefill.dtype,
+                    conv_output_prefill.device,
+                )
+                scratch_buffers = prefill_scratch.get(scratch_key)
+            prepared = fused_post_conv_prep(
                 conv_output=conv_output_prefill,
                 a=a_prefill,
                 b=b_prefill,
@@ -2220,12 +2236,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 head_v_dim=self.head_v_dim,
                 apply_l2norm=True,
                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                _output_buffers=scratch_buffers,
             )
-            query_non_spec = query_non_spec.unsqueeze(0)
-            key_non_spec = key_non_spec.unsqueeze(0)
-            value_non_spec = value_non_spec.unsqueeze(0)
-            g_non_spec = g_non_spec.unsqueeze(0)
-            beta_non_spec = beta_non_spec.unsqueeze(0)
+            if prefill_scratch is not None and scratch_buffers is None:
+                prefill_scratch[scratch_key] = prepared
+            (
+                query_non_spec,
+                key_non_spec,
+                value_non_spec,
+                g_non_spec,
+                beta_non_spec,
+            ) = prepared
+            prepared_inputs = prefill_scratch is not None
+            if not prepared_inputs:
+                query_non_spec = query_non_spec.unsqueeze(0)
+                key_non_spec = key_non_spec.unsqueeze(0)
+                value_non_spec = value_non_spec.unsqueeze(0)
+                g_non_spec = g_non_spec.unsqueeze(0)
+                beta_non_spec = beta_non_spec.unsqueeze(0)
         else:
             query_non_spec, key_non_spec, value_non_spec = self.rearrange_mixed_qkv(
                 mixed_qkv_non_spec
@@ -2333,6 +2361,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         conv_state=conv_state,
                         conv_input=conv_input_non_spec,
                         output=prefill_out,
+                        prepared_inputs=prepared_inputs,
                     )
                 )
                 prefill_in_place = prefill_out is not None
@@ -2416,6 +2445,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         conv_state: torch.Tensor,
         conv_input: torch.Tensor | None,
         output: torch.Tensor | None,
+        prepared_inputs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """FlashInfer chunked prefill of the batch's prefill rows.
 
@@ -2467,6 +2497,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             checkpoint_cu_starts=plan.cu_starts if plan is not None else None,
             checkpoint_every_n_tokens=plan.every_n_tokens if plan is not None else 0,
             state_indices=state_indices if indexed else None,
+            prepared_inputs=prepared_inputs,
         )
         # Indexed FlashInfer already wrote the live state into its cache slot.
         if indexed:

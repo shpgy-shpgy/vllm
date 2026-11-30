@@ -7,9 +7,11 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import torch
+
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
-from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
 from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
@@ -35,6 +37,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -59,10 +62,12 @@ from vllm.v1.core.sched.request_queue import (
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
     get_mamba_prefill_checkpoint_position,
     is_mamba_prefill_checkpoint_valid,
+    iter_layer_specs,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import (
@@ -85,10 +90,49 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
-def _enable_gdn_prefill_coalescing(vllm_config: VllmConfig) -> bool:
-    """Enable coalescing only for the supported model and device."""
+def _supports_qwen35_default_encoder_graph(vllm_config: VllmConfig) -> bool:
+    """Preserve coalescing for the default 0.8B NVFP4 encoder graph."""
+    model = vllm_config.model_config
+    if model is None or envs.VLLM_QWEN35_EXACT_IMAGE_GRAPH:
+        return False
+    hf_config = getattr(model, "hf_config", None)
+    text_config = getattr(model, "hf_text_config", None)
+    quantization = getattr(hf_config, "quantization_config", None)
+    cache = vllm_config.cache_config
+    compilation = vllm_config.compilation_config
+    return (
+        getattr(hf_config, "model_type", None) == "qwen3_5"
+        and getattr(text_config, "hidden_size", None) == 1024
+        and getattr(text_config, "num_hidden_layers", None) == 24
+        and isinstance(quantization, dict)
+        and quantization.get("quant_method") == "compressed-tensors"
+        and quantization.get("format") == "nvfp4-pack-quantized"
+        and model.dtype == torch.bfloat16
+        and model.max_model_len == 32768
+        and not model.enforce_eager
+        and vllm_config.parallel_config.tensor_parallel_size == 1
+        and cache.enable_prefix_caching
+        and cache.mamba_cache_mode == "align"
+        and cache.mamba_ssm_cache_dtype == "bfloat16"
+        and cache.cache_dtype == "fp8"
+        and compilation.mode == CompilationMode.VLLM_COMPILE
+        and compilation.cudagraph_mode != CUDAGraphMode.NONE
+        and not compilation.compile_mm_encoder
+        and not compilation.encoder_cudagraph_token_budgets
+        and compilation.encoder_cudagraph_max_token_budget == 512
+        and compilation.encoder_cudagraph_max_vision_items_per_batch == 0
+        and compilation.encoder_cudagraph_max_frames_per_batch is None
+        and vllm_config.scheduler_config.max_num_seqs == 64
+    )
+
+
+def _enable_gdn_prefill_coalescing(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> bool:
+    """Enable guarded short-prefill coalescing for SM120 hybrid GDN models."""
     if (
         not envs.VLLM_GDN_PREFILL_COALESCE
+        or envs.VLLM_GDN_PREFILL_COALESCE_MAX_TOKENS <= 0
         or not vllm_config.use_v2_model_runner
         or vllm_config.num_speculative_tokens
         or vllm_config.lora_config is not None
@@ -100,24 +144,28 @@ def _enable_gdn_prefill_coalescing(vllm_config: VllmConfig) -> bool:
     model = vllm_config.model_config
     if model is None:
         return False
-    hf_config = getattr(model, "hf_config", None)
-    text_config = getattr(model, "hf_text_config", None)
-    quantization = getattr(hf_config, "quantization_config", None)
     parallel = vllm_config.parallel_config
-    cache = vllm_config.cache_config
+    compilation = vllm_config.compilation_config
     if (
-        getattr(hf_config, "model_type", None) != "qwen3_5"
-        or getattr(text_config, "hidden_size", None) != 1024
-        or getattr(text_config, "num_hidden_layers", None) != 24
-        or not isinstance(quantization, dict)
-        or quantization.get("quant_method") != "compressed-tensors"
-        or quantization.get("format") != "nvfp4-pack-quantized"
-        or parallel.tensor_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
+        parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
-        or not cache.enable_prefix_caching
-        or cache.mamba_cache_mode != "align"
-        or vllm_config.compilation_config.cudagraph_mm_encoder
+        or (
+            compilation.cudagraph_mm_encoder
+            and not _supports_qwen35_default_encoder_graph(vllm_config)
+        )
+        or compilation.cudagraph_mode == CUDAGraphMode.FULL
+    ):
+        return False
+
+    specs = [
+        spec
+        for group in kv_cache_config.kv_cache_groups
+        for spec in iter_layer_specs(group.kv_cache_spec)
+    ]
+    if not any(isinstance(spec, FullAttentionSpec) for spec in specs) or not any(
+        isinstance(spec, MambaSpec)
+        and spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+        for spec in specs
     ):
         return False
 
@@ -435,12 +483,21 @@ class Scheduler(SchedulerInterface):
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
-        self._gdn_prefill_coalescing = _enable_gdn_prefill_coalescing(vllm_config)
+        self._gdn_prefill_coalescing = _enable_gdn_prefill_coalescing(
+            vllm_config, kv_cache_config
+        )
+        self._gdn_prefill_coalesce_max_tokens = (
+            envs.VLLM_GDN_PREFILL_COALESCE_MAX_TOKENS
+        )
         self._gdn_last_deferred_request_id: str | None = None
+        self._gdn_deferred_prev_step = False
+        self._gdn_prev_step_prefill_tokens = 0
+        self._gdn_prev_step_decode_reqs = 0
         if self._gdn_prefill_coalescing:
             logger.info(
-                "Enabled GDN prefill coalescing for Qwen3.5 0.8B NVFP4; "
-                "set VLLM_GDN_PREFILL_COALESCE=0 to disable."
+                "Enabled GDN prefill coalescing (max_tokens=%d); "
+                "set VLLM_GDN_PREFILL_COALESCE=0 to disable.",
+                self._gdn_prefill_coalesce_max_tokens,
             )
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
@@ -770,31 +827,107 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _reset_gdn_prefill_coalesce_state(self) -> None:
+        self._gdn_last_deferred_request_id = None
+        self._gdn_deferred_prev_step = False
+
     def _coalesce_gdn_prefill(self) -> bool:
-        """Defer a lone waiting prefill for at most one scheduling step."""
+        """Defer small waiting prefills by at most one step during steady decode."""
+        max_tokens = self._gdn_prefill_coalesce_max_tokens
         if (
-            len(self.running) < 8
-            or len(self.waiting) != 1
+            max_tokens <= 0
+            or self._gdn_deferred_prev_step
+            or self._gdn_prev_step_decode_reqs == 0
+            or self._gdn_prev_step_prefill_tokens >= max_tokens
+            or not self.waiting
+            or self.deferred_waiting
             or self.kv_holding_waiting
             or self.async_kv_waiting
-            or self.deferred_waiting
             or self.prefill_capacity_bound
             or any(request.is_prefill_chunk for request in self.running)
         ):
-            self._gdn_last_deferred_request_id = None
+            self._reset_gdn_prefill_coalesce_state()
+            return False
+
+        if (
+            len(self.running) + self.num_waiting_for_streaming_input + len(self.waiting)
+            >= self.max_num_active_reqs
+        ):
+            self._reset_gdn_prefill_coalesce_state()
+            return False
+
+        next_step = self.current_step + 1
+        active_decode = 0
+        for request in self.running:
+            if (
+                request.num_output_placeholders > 0
+                and request.num_computed_tokens + 2 - request.num_output_placeholders
+                >= request.num_prompt_tokens + request.max_tokens
+            ):
+                continue
+            if next_step < request.next_decode_eligible_step:
+                continue
+            active_decode += 1
+        if active_decode == 0 or len(self.waiting) * 2 > active_decode:
+            self._reset_gdn_prefill_coalesce_state()
+            return False
+
+        available_budget = self.scheduler_config.max_num_batched_tokens - active_decode
+        limit = min(max_tokens, available_budget // 2)
+        if limit <= 0:
+            self._reset_gdn_prefill_coalesce_state()
+            return False
+
+        encoder_limit = self.max_num_encoder_input_tokens // 2
+        waiting_prefill_tokens = 0
+        waiting_encoder_tokens = 0
+        for request in self.waiting:
+            if (
+                request.status == RequestStatus.PREEMPTED
+                or request.num_output_tokens > 0
+            ):
+                self._reset_gdn_prefill_coalesce_state()
+                return False
+            num_computed = request.num_computed_tokens
+            if num_computed == 0 and self.cache_config.enable_prefix_caching:
+                num_computed = self.kv_cache_manager.get_num_cached_tokens(request)
+            num_new_tokens = max(request.num_tokens - num_computed, 0)
+            waiting_prefill_tokens += num_new_tokens
+            if waiting_prefill_tokens > limit:
+                self._reset_gdn_prefill_coalesce_state()
+                return False
+            if request.mm_features and num_new_tokens > 0:
+                if self.is_encoder_decoder or encoder_limit <= 0:
+                    self._reset_gdn_prefill_coalesce_state()
+                    return False
+                lo, hi = get_mm_features_in_window(
+                    request.mm_features, start=num_computed, end=request.num_tokens
+                )
+                for i in range(lo, hi):
+                    mm_feature = request.mm_features[i]
+                    if mm_feature.identifier in self.encoder_cache_manager.cached:
+                        continue
+                    waiting_encoder_tokens += mm_feature.mm_position.length
+                    if waiting_encoder_tokens > encoder_limit:
+                        self._reset_gdn_prefill_coalesce_state()
+                        return False
+
+        if waiting_prefill_tokens == 0:
+            self._reset_gdn_prefill_coalesce_state()
             return False
 
         request_id = self.waiting.peek_request().request_id
         if request_id == self._gdn_last_deferred_request_id:
-            self._gdn_last_deferred_request_id = None
+            self._reset_gdn_prefill_coalesce_state()
             return False
         self._gdn_last_deferred_request_id = request_id
+        self._gdn_deferred_prev_step = True
         return True
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self._gdn_prefill_coalescing:
             if throttle_prefills:
-                self._gdn_last_deferred_request_id = None
+                self._reset_gdn_prefill_coalesce_state()
             else:
                 throttle_prefills = self._coalesce_gdn_prefill()
         self.current_step += 1
@@ -1810,6 +1943,18 @@ class Scheduler(SchedulerInterface):
         # last_prefill_step includes the step that carried the prefill.
         if total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+            if self._gdn_prefill_coalescing:
+                prev_prefill_tokens = sum(
+                    num_scheduled_tokens[req.request_id] for req in scheduled_new_reqs
+                )
+                prev_decode_reqs = 0
+                for req in scheduled_running_reqs:
+                    if req.is_prefill_chunk:
+                        prev_prefill_tokens += num_scheduled_tokens[req.request_id]
+                    else:
+                        prev_decode_reqs += 1
+                self._gdn_prev_step_prefill_tokens = prev_prefill_tokens
+                self._gdn_prev_step_decode_reqs = prev_decode_reqs
 
         # Restart the cadence interval from any step that carried prefill,
         # whether a new admission or a running chunk.

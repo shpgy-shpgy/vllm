@@ -99,6 +99,10 @@ This policy has two benefits:
 
 You can tune the performance by adjusting `max_num_batched_tokens`:
 
+For Qwen3.5 0.8B models, the default is 8192 when the value is not explicitly
+set, regardless of weight or activation quantization. Normal model and
+scheduler limits still apply; an explicit value takes precedence.
+
 - Smaller values (e.g., 2048) achieve better ITL because there are fewer prefills slowing down decodes.
 - Higher values achieve better time to first token (TTFT) as you can process more prefill tokens in a batch.
 - For optimal throughput, we recommend setting `max_num_batched_tokens > 8192` especially for smaller models on large GPUs.
@@ -554,3 +558,65 @@ If you observe that GPU utilization is lower than expected, CPU contention may b
 vLLM supports multiple attention backends optimized for different hardware and use cases. The backend is automatically selected based on your GPU architecture, model type, and configuration, but you can also manually specify one for optimal performance.
 
 For detailed information on available backends, their feature support, and how to configure them, see the [Attention Backend Feature Support](../design/attention_backends.md) documentation.
+
+## GDN prefill coalescing on SM120
+
+For models with both Gated DeltaNet (GDN) and full attention layers on SM120
+CUDA devices, vLLM can defer short waiting prefills for one scheduling step
+while other requests are decoding. Eligibility is determined from the loaded
+layers' cache specifications rather than a model name.
+This can combine arrivals into fewer mixed prefill steps. The optimization is
+independent of model quantization, tensor parallel size and prefix caching.
+It requires the V2 model runner, a single pipeline and data parallel rank,
+and disables itself for speculative decoding, LoRA, KV or encoder transfers,
+full prefill CUDA graphs and multimodal encoder CUDA graphs, except for the
+default Qwen3.5 0.8B NVFP4 image encoder graph configuration described below.
+
+The scheduler applies further guards for active decode requests, available
+batch capacity, uncached prefill size, preemption and encoder compute budget.
+Multimodal requests can be deferred when their uncached encoder work fits
+within half of the encoder budget. Set
+`VLLM_GDN_PREFILL_COALESCE=0` to disable coalescing. The maximum total number
+of uncached waiting prefill tokens is 1024 by default; change it with
+`VLLM_GDN_PREFILL_COALESCE_MAX_TOKENS`, or set it to zero or less to disable
+coalescing. The performance benefit depends on the model and workload;
+workloads that cannot tolerate an extra decode step of waiting can disable the
+optimization.
+
+## Image encoder graphs for Qwen3.5 0.8B NVFP4
+
+For the tested Qwen3.5 0.8B NVFP4 configuration on a single SM120 GPU,
+vLLM enables image encoder CUDA graphs with a maximum token budget of 512 by
+default. The guarded GDN prefill coalescing policy remains enabled with this
+default encoder graph configuration; other encoder graph configurations are
+excluded.
+The automatic default applies to BF16 model and SSM state, FP8 KV cache,
+prefix caching, FlashInfer attention, 64 maximum sequences and a 32768-token
+context. It is not enabled for the 2B model, eager execution, offloading,
+speculative decoding or other untested setups.
+
+For this same balanced API-serving configuration, the default maximum number
+of batched tokens is 8192, with prefill CUDA graphs captured at sizes up to
+8192 and decode graphs up to 64 requests. Explicit batch-token and CUDA graph
+capture settings take precedence. Larger graphs and the increased token budget
+can leave less GPU memory available for KV cache; capacity depends on the GPU
+and workload.
+
+Set `--compilation-config '{"cudagraph_mm_encoder":false}'` to disable the
+automatic image graphs. To configure graphs manually, set
+`cudagraph_mm_encoder` to `true` and specify the desired encoder graph
+budgets.
+
+## Exact-size image encoder graphs for Qwen3.5 0.8B NVFP4
+
+Exact-size single-image encoder graphs for Qwen3.5 0.8B NVFP4 on SM120 are
+experimental. To test them, set `VLLM_QWEN35_EXACT_IMAGE_GRAPH=1`, set
+`cudagraph_mm_encoder` to `true`,
+`encoder_cudagraph_max_vision_items_per_batch` to `1`, and
+`encoder_cudagraph_max_frames_per_batch` to `1` in `--compilation-config`.
+Use `encoder_cudagraph_token_budgets` to list the image output-token sizes
+that occur frequently in the target workload. Only a single image whose size
+matches a captured budget uses a graph; other inputs use the model's normal
+multimodal encoder. Graph replay can change request batching and model outputs,
+so compare accuracy on the target workload before enabling it. The option is
+disabled by default.

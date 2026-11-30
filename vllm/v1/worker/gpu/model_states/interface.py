@@ -188,6 +188,10 @@ class ModelState(ABC):
         """Pre-allocated inputs_embeds buffer for dummy runs (contents unused)."""
         return None
 
+    def get_decode_embedding_weight(self) -> torch.Tensor | None:
+        """Return an unmodified token embedding table suitable for decode fusion."""
+        return None
+
     def execute_mm_encoder(
         self, scheduled_encoder_inputs: dict[str, list[int]]
     ) -> None:

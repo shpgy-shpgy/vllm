@@ -3166,6 +3166,61 @@ class EngineArgs:
         self.reasoning_config.reasoning_parser = self.reasoning_parser
 
     @staticmethod
+    def _is_qwen35_08b_model(model_config: ModelConfig) -> bool:
+        text_config = model_config.hf_text_config
+        return (
+            getattr(text_config, "model_type", None) == "qwen3_5_text"
+            and getattr(text_config, "hidden_size", None) == 1024
+            and getattr(text_config, "num_hidden_layers", None) == 24
+        )
+
+    def _set_qwen35_08b_cudagraph_defaults(self, model_config: ModelConfig) -> None:
+        if not self._is_qwen35_08b_model(model_config):
+            return
+
+        compilation = self.compilation_config
+        if any(
+            value is not None
+            for value in (
+                self.cudagraph_capture_sizes,
+                self.max_cudagraph_capture_size,
+                compilation.cudagraph_capture_sizes,
+                compilation.max_cudagraph_capture_size,
+            )
+        ):
+            return
+
+        default_prefill = (
+            compilation.prefill_cudagraph_capture_token_sizes is None
+            and compilation.max_prefill_cudagraph_capture_tokens is None
+        )
+        default_decode = (
+            compilation.decode_cudagraph_capture_request_sizes is None
+            and compilation.max_decode_cudagraph_capture_requests is None
+        )
+        if not default_prefill and not default_decode:
+            return
+
+        assert self.max_num_batched_tokens is not None
+        assert self.max_num_seqs is not None
+        sizes = [1, 2, 4]
+        for exponent in range(3, 11):
+            n = 2**exponent
+            sizes.extend(range(n, 2 * n, n // 4))
+        sizes.extend(range(2048, self.max_num_batched_tokens + 1, 512))
+        sizes = [size for size in sizes if size <= self.max_num_batched_tokens]
+
+        # CLI parser defaults can be shared by multiple EngineArgs objects.
+        compilation = copy.deepcopy(compilation)
+        self.compilation_config = compilation
+        if default_prefill:
+            compilation.prefill_cudagraph_capture_token_sizes = sizes
+        if default_decode:
+            compilation.decode_cudagraph_capture_request_sizes = [
+                size for size in sizes if size <= self.max_num_seqs
+            ]
+
+    @staticmethod
     def _get_min_mm_batched_tokens(
         model_config: ModelConfig,
     ) -> tuple[int, str] | None:
@@ -3214,7 +3269,9 @@ class EngineArgs:
         orig_max_num_seqs = self.max_num_seqs
 
         if self.max_num_batched_tokens is None:
-            if parallel_config.use_batched_dp_moe:
+            if self._is_qwen35_08b_model(model_config):
+                self.max_num_batched_tokens = 8192
+            elif parallel_config.use_batched_dp_moe:
                 self.max_num_batched_tokens = (
                     SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP
                 )
@@ -3288,6 +3345,8 @@ class EngineArgs:
                 self.max_num_seqs,
                 usage_context.value if usage_context else None,
             )
+
+        self._set_qwen35_08b_cudagraph_defaults(model_config)
 
 
 @dataclass

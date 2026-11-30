@@ -30,12 +30,91 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
     is_conv_state_dim_first,
 )
+from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (  # noqa: E402
+    fused_post_conv_prep,
+)
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
     GDNFlashInferCheckpointPlan,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="SM120 CUDA is required",
+)
+@pytest.mark.parametrize("use_cp", [False, "auto"])
+@torch.inference_mode()
+def test_reused_prefill_scratch_preserves_layer_outputs_and_states(use_cp):
+    """Later layers may reuse scratch before earlier GPU work has completed."""
+    torch.manual_seed(481)
+    length, heads, dim = 256, 16, 128
+    inputs = []
+    for _ in range(3):
+        conv = torch.randn(
+            (length, 3 * heads * dim), device="cuda", dtype=torch.bfloat16
+        )
+        a = torch.randn((length, heads), device="cuda", dtype=torch.bfloat16)
+        b = torch.randn_like(a)
+        log_a = torch.randn(heads, device="cuda", dtype=torch.float32)
+        bias = torch.randn_like(log_a)
+        inputs.append((conv, a, b, log_a, bias))
+    initial = [
+        torch.randn((2, heads, dim, dim), device="cuda", dtype=torch.bfloat16) * 0.01
+        for _ in inputs
+    ]
+    cu_seqlens = torch.tensor([0, length], device="cuda", dtype=torch.int64)
+    indices = torch.tensor([1], device="cuda", dtype=torch.int32)
+
+    def run(reuse):
+        states = [state.clone() for state in initial]
+        outputs = []
+        buffers = None
+        for state, params in zip(states, inputs):
+            prepared = fused_post_conv_prep(
+                *params,
+                heads,
+                dim,
+                dim,
+                apply_l2norm=True,
+                output_g_exp=True,
+                _output_buffers=buffers if reuse else None,
+            )
+            if reuse:
+                if buffers is None:
+                    buffers = prepared
+                else:
+                    assert all(
+                        old.data_ptr() == new.data_ptr()
+                        for old, new in zip(buffers, prepared)
+                    )
+            q, k, v, g, beta = (
+                prepared if reuse else (tensor.unsqueeze(0) for tensor in prepared)
+            )
+            output, _ = fi_chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                state_indices=indices,
+                use_cp=use_cp,
+                prepared_inputs=reuse,
+            )
+            outputs.append(output)
+        return outputs, states
+
+    reference_outputs, reference_states = run(False)
+    actual_outputs, actual_states = run(True)
+    torch.accelerator.synchronize()
+    assert all(torch.equal(x, y) for x, y in zip(reference_outputs, actual_outputs))
+    assert all(torch.equal(x, y) for x, y in zip(reference_states, actual_states))
 
 
 @pytest.mark.skipif(

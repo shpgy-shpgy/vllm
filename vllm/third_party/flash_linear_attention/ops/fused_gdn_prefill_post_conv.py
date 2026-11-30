@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, tldevice, triton
 
 
 @triton.jit
@@ -47,6 +48,7 @@ def _fused_post_conv_kernel(
     APPLY_L2NORM: tl.constexpr,
     L2NORM_EPS: tl.constexpr,
     OUTPUT_G_EXP: tl.constexpr,
+    CUDA_LIBDEVICE_EXP: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BK: tl.constexpr,
@@ -152,7 +154,11 @@ def _fused_post_conv_kernel(
         g_vals = -tl.exp(A_log_val) * sp
 
         if OUTPUT_G_EXP:
-            g_vals = tl.exp(g_vals)
+            if CUDA_LIBDEVICE_EXP:
+                # Match the previous separate torch.exp before BF16 state updates.
+                g_vals = tldevice.exp(g_vals)
+            else:
+                g_vals = tl.exp(g_vals)
 
         beta_vals = tl.sigmoid(b_vals)
 
@@ -172,6 +178,7 @@ def fused_post_conv_prep(
     head_v_dim: int,
     apply_l2norm: bool = True,
     output_g_exp: bool = False,
+    _output_buffers: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused post-conv1d prep: split + l2norm + gating in one kernel.
 
@@ -208,11 +215,15 @@ def fused_post_conv_prep(
     )
 
     # Allocate outputs in target contiguous layout
-    q = torch.empty(L, H, K, dtype=dtype, device=device)
-    k = torch.empty(L, H, K, dtype=dtype, device=device)
-    v = torch.empty(L, HV, V, dtype=dtype, device=device)
-    g = torch.empty(L, HV, dtype=torch.float32, device=device)
-    beta = torch.empty(L, HV, dtype=torch.float32, device=device)
+    if _output_buffers is None:
+        q = torch.empty(L, H, K, dtype=dtype, device=device)
+        k = torch.empty(L, H, K, dtype=dtype, device=device)
+        v = torch.empty(L, HV, V, dtype=dtype, device=device)
+        g = torch.empty(L, HV, dtype=torch.float32, device=device)
+        beta = torch.empty(L, HV, dtype=torch.float32, device=device)
+    else:
+        # The caller owns these per-forward buffers and keys them by shape and dtype.
+        q, k, v, g, beta = _output_buffers
 
     if L == 0:
         return q, k, v, g, beta
@@ -249,6 +260,7 @@ def fused_post_conv_prep(
         APPLY_L2NORM=apply_l2norm,
         L2NORM_EPS=1e-6,
         OUTPUT_G_EXP=output_g_exp,
+        CUDA_LIBDEVICE_EXP=current_platform.is_cuda(),
         SOFTPLUS_THRESHOLD=20.0,
         BLOCK_T=BLOCK_T,
         BK=BK,

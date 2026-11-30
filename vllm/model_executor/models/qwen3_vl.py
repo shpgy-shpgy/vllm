@@ -2356,7 +2356,12 @@ class Qwen3VLForConditionalGeneration(
         flattened_patch_size = (
             in_channels * temporal_patch_size * patch_size * patch_size
         )
-        if hasattr(self.visual, "_pixel_normalization_lut"):
+        input_dtype = (
+            torch.uint8
+            if hasattr(self.visual, "_pixel_normalization_lut")
+            else self.visual.input_norm.input_dtype or dtype
+        )
+        if input_dtype == torch.uint8:
             dummy_pixel_values = torch.randint(
                 0,
                 256,
@@ -2369,7 +2374,7 @@ class Qwen3VLForConditionalGeneration(
                 total_patches,
                 flattened_patch_size,
                 device=device,
-                dtype=self.visual.input_norm.input_dtype or dtype,
+                dtype=input_dtype,
             )
 
         # Override max_seqlen with a safe upper bound for capture.

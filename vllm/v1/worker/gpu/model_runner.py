@@ -136,6 +136,7 @@ from vllm.v1.worker.gpu.input_batch import (
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
+    prepare_single_decode_inputs,
     set_dummy_context,
 )
 from vllm.v1.worker.gpu.kv_connector import (
@@ -352,6 +353,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.single_logit_offsets = torch.arange(
             self.max_num_reqs + 1, device=self.device, dtype=torch.int32
         )
+        self.single_decode_logits_indices = (
+            torch.arange(self.max_num_reqs, device=self.device, dtype=torch.int64)
+            if vllm_config.use_fused_single_decode_inputs()
+            else None
+        )
+        self._fused_decode_embedding_weight: torch.Tensor | None = None
         self.single_logit_local_pos = torch.zeros(
             self.max_num_reqs, device=self.device, dtype=torch.int32
         )
@@ -462,6 +469,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        if (
+            getattr(self, "single_decode_logits_indices", None) is not None
+            and self.is_first_pp_rank
+            and not getattr(self, "use_pp", False)
+        ):
+            self._fused_decode_embedding_weight = (
+                self.model_state.get_decode_embedding_weight()
+            )
         self._hybrid_lm_head_processors = self._collect_hybrid_lm_head_processors()
 
         self.decode_query_len = (
@@ -1640,14 +1655,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Get query_start_loc.
         # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
         num_reqs_padded = batch_desc.num_reqs or num_reqs
-        query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
-        query_start_loc_np[0] = 0
-        np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
-        # Pad for full CUDA graph mode.
-        # Some attention backends like FA3 require query_start_loc to be non-decreasing.
-        query_start_loc_np[num_reqs + 1 :] = num_tokens
+        # Scheduled requests have at least one token. Keep all prefills,
+        # including a new request's one-token first chunk, on the general path.
+        single_decode = (
+            self.single_decode_logits_indices is not None
+            and not batch_req_state.has_prefill
+            and num_tokens == num_reqs
+            and num_draft_tokens_per_req is None
+            and adaptive_verification is None
+            and self.pcp_manager is None
+            and self.model_state.num_new_sampled_tokens_per_step == 1
+        )
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        if single_decode:
+            query_start_loc_np = np.minimum(self.single_logit_offsets_np, num_reqs)
+            prepare_single_decode_inputs(
+                self.input_buffers.input_ids,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+                query_start_loc,
+                idx_mapping,
+                self.req_states.num_computed_tokens.gpu,
+                self.req_states.prefill_len.gpu,
+                self.req_states.last_sampled_tokens,
+            )
+        else:
+            query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
+            query_start_loc_np[0] = 0
+            np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
+            # Some attention backends require non-decreasing padded offsets.
+            query_start_loc_np[num_reqs + 1 :] = num_tokens
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -1676,29 +1714,34 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
+        if not single_decode:
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+        if single_decode:
+            assert self.single_decode_logits_indices is not None
+            logits_indices = self.single_decode_logits_indices[:num_reqs]
+        else:
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1773,10 +1816,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return input_batch
 
     def prepare_attn(
-        self, input_batch: InputBatch
+        self,
+        input_batch: InputBatch,
+        embedding: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
+
+        if embedding is not None:
+            return self.block_tables.gather_single_decode_tables_and_slots(
+                input_batch.idx_mapping,
+                input_batch.positions,
+                num_reqs_padded=input_batch.num_reqs_after_padding,
+                num_tokens_padded=input_batch.num_tokens_after_padding,
+                embedding=embedding,
+            )
 
         # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
         block_tables = self.block_tables.gather_block_tables(
@@ -1839,7 +1893,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            identity_indices = getattr(self, "single_decode_logits_indices", None)
+            if (
+                getattr(self, "_fused_decode_embedding_weight", None) is not None
+                and identity_indices is not None
+                and input_batch.num_reqs > 0
+                and input_batch.logits_indices.data_ptr() == identity_indices.data_ptr()
+                and hidden_states.ndim == 2
+                and hidden_states.is_contiguous()
+            ):
+                sample_hidden_states = hidden_states[: input_batch.num_reqs]
+            else:
+                sample_hidden_states = hidden_states[input_batch.logits_indices]
             logits = None
             num_reqs = int(
                 getattr(input_batch, "num_reqs", sample_hidden_states.shape[0])
@@ -2187,6 +2252,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         cudagraph_stats = None
+        fused_decode_embedding = False
         if not dummy_run:
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
@@ -2196,7 +2262,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            embedding = None
+            weight = getattr(self, "_fused_decode_embedding_weight", None)
+            identity_indices = getattr(self, "single_decode_logits_indices", None)
+            if (
+                weight is not None
+                and identity_indices is not None
+                and input_batch.num_reqs > 0
+                and not input_batch.has_prefill
+                and input_batch.num_tokens == input_batch.num_reqs
+                and input_batch.num_draft_tokens == 0
+                and input_batch.logits_indices.data_ptr() == identity_indices.data_ptr()
+                and self.pcp_manager is None
+                and self.block_tables.num_kv_cache_groups > 0
+                and self.block_tables.cp_size == 1
+                and not self.block_tables.has_sliding_window_groups
+                and not scheduler_output.scheduled_encoder_inputs
+            ):
+                embedding = (
+                    input_batch.input_ids,
+                    weight,
+                    self.model_state.encoder_runner.inputs_embeds,
+                )
+                fused_decode_embedding = True
+            if embedding is None:
+                block_tables, slot_mappings = self.prepare_attn(input_batch)
+            else:
+                block_tables, slot_mappings = self.prepare_attn(input_batch, embedding)
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2342,9 +2434,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 with self.ec_connector.maybe_get_output(
                     scheduler_output
                 ) as ec_connector_output:
-                    inputs_embeds = self.model_state.prepare_inputs_embeds(
-                        scheduled_encoder_inputs, input_batch, self.req_states
-                    )
+                    if fused_decode_embedding:
+                        inputs_embeds = self.model_state.encoder_runner.inputs_embeds[
+                            : input_batch.num_tokens_after_padding
+                        ]
+                    else:
+                        inputs_embeds = self.model_state.prepare_inputs_embeds(
+                            scheduled_encoder_inputs, input_batch, self.req_states
+                        )
             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
                 input_ids = None
 

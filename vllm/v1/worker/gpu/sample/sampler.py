@@ -87,6 +87,7 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+        self._simple_greedy = np.zeros(max_num_reqs, dtype=bool)
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
@@ -137,6 +138,25 @@ class Sampler:
         self.may_mask_logits[req_idx] = may_mask
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
+        if type(self) is Sampler:
+            # Keep this in sync with the request-level fast-path guards below.
+            # Streaming updates and reused slots also go through add_request.
+            states = self.sampling_states
+            self._simple_greedy[req_idx] = bool(
+                states.temperature.np[req_idx] == 0.0
+                and states.top_k.np[req_idx] == states.vocab_size
+                and states.top_p.np[req_idx] == 1.0
+                and states.min_p.np[req_idx] == 0.0
+                and states.num_logprobs[req_idx] == NO_LOGPROBS
+                and self.logprob_token_ids_state.num_token_ids.np[req_idx] == 0
+                and not self.penalties_state.use_penalty[req_idx]
+                and not self.logit_bias_state.use_logit_bias[req_idx]
+                and self.bad_words_state.num_bad_words.np[req_idx] == 0
+                and (
+                    not self.thinking_budget_state.enabled
+                    or not self.thinking_budget_state.use_thinking_budget[req_idx]
+                )
+            )
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
 
@@ -170,6 +190,20 @@ class Sampler:
         falls back to the regular sampler.
         """
         idx_mapping_np = input_batch.idx_mapping_np
+        if (
+            type(self) is Sampler
+            and idx_mapping_np.size > 0
+            and not self.compute_nans
+            and not self.return_sampling_mask
+            and self.trace_replay_state is None
+            and not self.has_custom_logits_processors
+            and self._simple_greedy[idx_mapping_np].all()
+            and (
+                (envs.VLLM_HYBRID_NVFP4_LM_HEAD and input_batch.num_draft_tokens == 0)
+                or not self.sampling_states.seeds_set[idx_mapping_np].any()
+            )
+        ):
+            return ("greedy", self.sampling_states.vocab_size, 1.0, 0.0, False)
         if (
             type(self) is not Sampler
             or idx_mapping_np.size == 0

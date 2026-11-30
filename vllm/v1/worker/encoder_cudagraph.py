@@ -10,6 +10,7 @@ from typing import Any, TypeAlias
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -22,6 +23,7 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.model_executor.models.vision import get_load_balance_assignment
+from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up_to
 from vllm.utils.torch_utils import current_stream
@@ -596,6 +598,12 @@ class EncoderCudaGraphManager:
 
         graph_meta.graph.replay()
 
+        if envs.VLLM_QWEN35_EXACT_IMAGE_GRAPH and not getattr(
+            self, "_exact_image_graph_logged", False
+        ):
+            logger.info("Replayed an exact-size Qwen3.5 image encoder CUDA graph.")
+            self._exact_image_graph_logged = True
+
         self.graph_hits += num_items
         return graph_meta.output_buffer
 
@@ -798,7 +806,7 @@ class EncoderCudaGraphManager:
     def execute(
         self,
         mm_kwargs: dict[str, Any],
-    ) -> list[torch.Tensor]:
+    ) -> list[torch.Tensor] | None:
         """Execute encoder using CUDA graph with optional DP.
 
         Args:
@@ -806,9 +814,49 @@ class EncoderCudaGraphManager:
                 input tensor and grid dimensions.
 
         Returns:
-            List of encoder outputs (one per item).
+            List of encoder outputs (one per item), or None to use the
+            model's original multimodal encoding path.
 
         """
+        if envs.VLLM_QWEN35_EXACT_IMAGE_GRAPH:
+            model_config = self.vllm_config.model_config
+            hf_config = getattr(model_config, "hf_config", None)
+            text_config = getattr(model_config, "hf_text_config", None)
+            quantization = getattr(hf_config, "quantization_config", None)
+            parallel = self.vllm_config.parallel_config
+            if (
+                getattr(hf_config, "model_type", None) != "qwen3_5"
+                or getattr(text_config, "hidden_size", None) != 1024
+                or getattr(text_config, "num_hidden_layers", None) != 24
+                or not isinstance(quantization, dict)
+                or quantization.get("quant_method") != "compressed-tensors"
+                or quantization.get("format") != "nvfp4-pack-quantized"
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or parallel.data_parallel_size != 1
+                or not current_platform.is_cuda()
+                or not current_platform.is_device_capability(
+                    120, device_id=self.device.index
+                )
+                or self.use_dp
+                or self.max_batch_size != 1
+                or self.max_frames_per_batch not in (0, 1)
+                or len(self.path_token_budgets) != 1
+                or self._capture_axes
+                or self.model.get_input_modality(mm_kwargs) != "image"
+                or "pixel_values" not in mm_kwargs
+            ):
+                return None
+            specs = self._get_item_specs(mm_kwargs)
+            if len(specs) != 1 or specs[0].output_tokens not in self.token_budgets:
+                if not getattr(self, "_exact_image_fallback_logged", False):
+                    logger.info(
+                        "Using the original multimodal encoder for inputs without "
+                        "an exact single-image CUDA graph."
+                    )
+                    self._exact_image_fallback_logged = True
+                return None
+
         if self.use_dp:
             per_item_out_tokens = self._get_per_item_out_tokens(mm_kwargs)
 

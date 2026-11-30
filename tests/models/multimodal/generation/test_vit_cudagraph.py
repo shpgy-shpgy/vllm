@@ -261,7 +261,10 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             "Describe this video in one sentence."
         ),
         needs_video_metadata=True,
-        vllm_runner_kwargs={"enable_chunked_prefill": True},
+        vllm_runner_kwargs={
+            "enable_chunked_prefill": True,
+            "mm_device_do_normalize": True,
+        },
         marks=[pytest.mark.core_model],
     ),
     "internvl": VitCudagraphTestConfig(
@@ -643,6 +646,7 @@ def _check_eonly_encoder_outputs(worker, batches):
         for batch in batches:
             kwargs = {key: value.to(runner.device) for key, value in batch.items()}
             actual = manager.execute(kwargs)
+            assert actual is not None
             expected = runner.model.embed_multimodal(**kwargs)
             assert len(actual) == len(expected)
             for output, reference in zip(actual, expected):

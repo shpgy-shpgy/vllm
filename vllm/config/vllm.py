@@ -2027,6 +2027,7 @@ class VllmConfig:
         self._validate_model_runner()
         self._resolve_extensible_kv_cache()
 
+        self._resolve_mm_encoder_cudagraph_default()
         self._validate_profiler_config()
         from vllm.mach.mxfp6.qwen35_08b import configure as configure_qwen35_08b
 
@@ -3432,6 +3433,164 @@ class VllmConfig:
             unsupported.append("dual batch overlap with encoder only models")
 
         return unsupported
+
+    def use_fused_single_decode_inputs(self) -> bool:
+        """Select the validated single-token decode input preparation path."""
+        model = self.model_config
+        if model is None:
+            return False
+        hf_config = model.hf_config
+        text_config = model.hf_text_config
+        vision_config = getattr(hf_config, "vision_config", None)
+        quantization = getattr(hf_config, "quantization_config", None)
+        parallel = self.parallel_config
+        cache = self.cache_config
+        scheduler = self.scheduler_config
+        compilation = self.compilation_config
+        if (
+            getattr(hf_config, "model_type", None) != "qwen3_5"
+            or "Qwen3_5ForConditionalGeneration"
+            not in (getattr(hf_config, "architectures", None) or ())
+            or getattr(text_config, "hidden_size", None) != 1024
+            or getattr(text_config, "num_hidden_layers", None) != 24
+            or getattr(vision_config, "hidden_size", None) != 768
+            or getattr(vision_config, "depth", None) != 12
+            or getattr(vision_config, "num_heads", None) != 12
+            or getattr(vision_config, "intermediate_size", None) != 3072
+            or getattr(vision_config, "out_hidden_size", None) != 1024
+            or getattr(vision_config, "patch_size", None) != 16
+            or getattr(vision_config, "temporal_patch_size", None) != 2
+            or getattr(vision_config, "spatial_merge_size", None) != 2
+            or not isinstance(quantization, dict)
+            or quantization.get("quant_method") != "compressed-tensors"
+            or quantization.get("format") != "nvfp4-pack-quantized"
+            or model.dtype != torch.bfloat16
+            or model.enforce_eager
+            or model.enable_prompt_embeds
+            or model.max_model_len != 32768
+            or model.multimodal_config is None
+            or model.multimodal_config.language_model_only
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or parallel.enable_dbo
+            or parallel.use_ubatching
+            or not cache.enable_prefix_caching
+            or cache.mamba_cache_mode != "align"
+            or cache.mamba_ssm_cache_dtype != "bfloat16"
+            or cache.cache_dtype != "fp8"
+            or scheduler.max_num_seqs != 64
+            or getattr(self.attention_config.backend, "name", None) != "FLASHINFER"
+            or compilation.mode != CompilationMode.VLLM_COMPILE
+            or compilation.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+            or compilation.compile_mm_encoder
+            or not compilation.cudagraph_mm_encoder
+            or compilation.encoder_cudagraph_token_budgets
+            or compilation.encoder_cudagraph_max_token_budget != 512
+            or compilation.encoder_cudagraph_max_vision_items_per_batch != 0
+            or compilation.encoder_cudagraph_max_frames_per_batch is not None
+            or self.lora_config is not None
+            or self.speculative_config is not None
+            or self.kv_transfer_config is not None
+            or self.ec_transfer_config is not None
+            or self.offload_config.uva.cpu_offload_gb
+            or self.offload_config.prefetch.offload_group_size
+            or not (
+                self.kernel_config.enable_jit_warmup or cache.enable_extensible_kv_cache
+            )
+        ):
+            return False
+        try:
+            return current_platform.is_cuda() and current_platform.is_device_capability(
+                120
+            )
+        except (AssertionError, OSError, RuntimeError):
+            return False
+
+    def _resolve_mm_encoder_cudagraph_default(self) -> None:
+        """Select the tested Qwen3.5 0.8B image graph when unspecified."""
+        compilation = self.compilation_config
+        if compilation.cudagraph_mm_encoder is not None:
+            return
+        compilation.cudagraph_mm_encoder = False
+
+        model = self.model_config
+        if model is None:
+            return
+        hf_config = model.hf_config
+        text_config = model.hf_text_config
+        vision_config = getattr(hf_config, "vision_config", None)
+        quantization = getattr(hf_config, "quantization_config", None)
+        multimodal = model.multimodal_config
+        parallel = self.parallel_config
+        cache = self.cache_config
+        scheduler = self.scheduler_config
+        if (
+            envs.VLLM_QWEN35_EXACT_IMAGE_GRAPH
+            or getattr(hf_config, "model_type", None) != "qwen3_5"
+            or "Qwen3_5ForConditionalGeneration"
+            not in (getattr(hf_config, "architectures", None) or ())
+            or getattr(text_config, "hidden_size", None) != 1024
+            or getattr(text_config, "num_hidden_layers", None) != 24
+            or getattr(vision_config, "hidden_size", None) != 768
+            or getattr(vision_config, "depth", None) != 12
+            or getattr(vision_config, "num_heads", None) != 12
+            or getattr(vision_config, "intermediate_size", None) != 3072
+            or getattr(vision_config, "out_hidden_size", None) != 1024
+            or getattr(vision_config, "patch_size", None) != 16
+            or getattr(vision_config, "temporal_patch_size", None) != 2
+            or getattr(vision_config, "spatial_merge_size", None) != 2
+            or not isinstance(quantization, dict)
+            or quantization.get("quant_method") != "compressed-tensors"
+            or quantization.get("format") != "nvfp4-pack-quantized"
+            or model.dtype != torch.bfloat16
+            or model.enforce_eager
+            or model.max_model_len != 32768
+            or multimodal is None
+            or multimodal.language_model_only
+            or multimodal.get_limit_per_prompt("image") == 0
+            or self.is_mm_encoder_only
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.data_parallel_size != 1
+            or not cache.enable_prefix_caching
+            or cache.mamba_cache_mode != "align"
+            or cache.mamba_ssm_cache_dtype != "bfloat16"
+            or cache.cache_dtype != "fp8"
+            or scheduler.max_num_seqs != 64
+            or getattr(self.attention_config.backend, "name", None) != "FLASHINFER"
+            or compilation.mode != CompilationMode.VLLM_COMPILE
+            or compilation.cudagraph_mode == CUDAGraphMode.NONE
+            or compilation.compile_mm_encoder
+            or compilation.encoder_cudagraph_token_budgets
+            or compilation.encoder_cudagraph_max_token_budget != 5120
+            or compilation.encoder_cudagraph_max_vision_items_per_batch != 0
+            or compilation.encoder_cudagraph_max_frames_per_batch is not None
+            or self.lora_config is not None
+            or self.speculative_config is not None
+            or self.kv_transfer_config is not None
+            or self.ec_transfer_config is not None
+            or self.offload_config.uva.cpu_offload_gb
+            or self.offload_config.prefetch.offload_group_size
+        ):
+            return
+
+        try:
+            supported = current_platform.is_cuda() and (
+                current_platform.is_device_capability(120)
+            )
+        except (AssertionError, OSError, RuntimeError):
+            supported = False
+        if supported:
+            compilation.cudagraph_mm_encoder = True
+            compilation.encoder_cudagraph_max_token_budget = 512
+            logger.info(
+                "Enabled Qwen3.5 0.8B NVFP4 image encoder CUDA graphs "
+                "with a 512-token budget; set cudagraph_mm_encoder=false "
+                "in --compilation-config to disable."
+            )
 
     def _validate_profiler_config(self) -> None:
         if self.profiler_config.profiler != "proton":

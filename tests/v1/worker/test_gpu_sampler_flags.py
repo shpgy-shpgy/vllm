@@ -13,6 +13,7 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA required for sampler flag tests", allow_module_level=True)
 
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -111,6 +112,25 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
+
+
+def test_greedy_fast_path_respects_thinking_budget_after_slot_reuse():
+    sampler = _make_sampler()
+    batch = InputBatch.make_dummy(1, 1, InputBuffers(1, 1, DEVICE))
+    sampler.add_request(0, SamplingParams(temperature=0, thinking_token_budget=3))
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
+
+    sampler.add_request(0, SamplingParams(temperature=0))
+    params = sampler.get_vocab_parallel_sampling_params(batch)
+    assert params is not None and params[0] == "greedy"
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+def test_custom_processor_disables_greedy_fast_path(admitted: bool):
+    sampler = _make_sampler(custom_logits_processors=[_GateProcessor(admitted)])
+    batch = InputBatch.make_dummy(1, 1, InputBuffers(1, 1, DEVICE))
+    sampler.add_request(0, SamplingParams(temperature=0))
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
 
 
 def test_has_topp_only_rows():

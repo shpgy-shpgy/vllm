@@ -6,19 +6,361 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
+from transformers import (
+    PreTrainedConfig,
+    Qwen3_5Config,
+    Qwen3_5TextConfig,
+    Qwen3_5VisionConfig,
+)
 
 from tests.models.utils import build_model_context
+from vllm.config.compilation import CompilationConfig
 from vllm.config.ec_transfer import ECRole, ECTransferConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.model import ModelConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import hash_config
 from vllm.config.vllm import VllmConfig
+from vllm.engine.arg_utils import EngineArgs
+from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
+from vllm.usage.usage_lib import UsageContext
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("max_tokens", [None, 1024, 2048, 4096, 8192])
+@pytest.mark.parametrize(
+    (
+        "hidden_size",
+        "vision_size",
+        "compilation",
+        "ssm_dtype",
+        "max_seqs",
+        "expected",
+    ),
+    [
+        (1024, 768, {}, "bfloat16", 64, "auto"),
+        (
+            1024,
+            768,
+            {"prefill_cudagraph_capture_token_sizes": [1, 16, 128]},
+            "bfloat16",
+            64,
+            "auto",
+        ),
+        (2048, 768, {}, "bfloat16", 64, False),
+        (1024, 1152, {}, "bfloat16", 64, False),
+        (1024, 768, {"cudagraph_mm_encoder": False}, "bfloat16", 64, False),
+        (
+            1024,
+            768,
+            {"encoder_cudagraph_max_token_budget": 1024},
+            "bfloat16",
+            64,
+            False,
+        ),
+        (
+            1024,
+            768,
+            {"encoder_cudagraph_max_token_budget": None},
+            "bfloat16",
+            64,
+            False,
+        ),
+        (
+            1024,
+            768,
+            {"cudagraph_mm_encoder": True, "encoder_cudagraph_max_token_budget": 1024},
+            "bfloat16",
+            64,
+            True,
+        ),
+        (1024, 768, {}, "float32", 64, False),
+        (1024, 768, {}, "bfloat16", 32, False),
+    ],
+)
+def test_qwen35_image_cudagraph_default_and_overrides(
+    tmp_path,
+    monkeypatch,
+    hidden_size,
+    vision_size,
+    compilation,
+    ssm_dtype,
+    max_seqs,
+    expected,
+    max_tokens,
+):
+    """Only the supported default is automatic; explicit choices are kept."""
+    monkeypatch.delenv("VLLM_QWEN35_EXACT_IMAGE_GRAPH", raising=False)
+    text = Qwen3_5TextConfig(
+        hidden_size=hidden_size,
+        intermediate_size=hidden_size * 2,
+        num_hidden_layers=24,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=128,
+        vocab_size=128,
+    )
+    model = Qwen3_5Config(
+        text_config=text.to_dict(),
+        vision_config=Qwen3_5VisionConfig(
+            hidden_size=vision_size,
+            depth=12,
+            num_heads=12,
+            intermediate_size=3072,
+            out_hidden_size=1024,
+            patch_size=16,
+            temporal_patch_size=2,
+            spatial_merge_size=2,
+        ).to_dict(),
+        architectures=["Qwen3_5ForConditionalGeneration"],
+    )
+    model.quantization_config = {
+        "quant_method": "compressed-tensors",
+        "format": "nvfp4-pack-quantized",
+        "config_groups": {},
+        "ignore": [],
+    }
+    model.save_pretrained(tmp_path)
+    config_args = {
+        "model": str(tmp_path),
+        "skip_tokenizer_init": True,
+        "dtype": "bfloat16",
+        "max_model_len": 32768,
+        "max_num_seqs": max_seqs,
+        "max_num_batched_tokens": max_tokens,
+        "attention_backend": AttentionBackendEnum.FLASHINFER,
+        "mamba_ssm_cache_dtype": ssm_dtype,
+        "kv_cache_dtype": "fp8",
+        "enable_prefix_caching": True,
+        "compilation_config": CompilationConfig(**compilation),
+    }
+    config = EngineArgs(**config_args).create_engine_config(
+        usage_context=UsageContext.OPENAI_API_SERVER
+    )
+    should_enable = (
+        current_platform.is_device_capability(120) if expected == "auto" else expected
+    )
+    assert config.compilation_config.cudagraph_mm_encoder is should_enable
+    if expected == "auto" and should_enable:
+        assert config.compilation_config.encoder_cudagraph_max_token_budget == 512
+    else:
+        assert config.compilation_config.encoder_cudagraph_max_token_budget == (
+            compilation.get("encoder_cudagraph_max_token_budget", 5120)
+        )
+    # The fused decode input path is limited to the same validated default.
+    assert config.use_fused_single_decode_inputs() is (
+        expected == "auto" and should_enable
+    )
+    if max_tokens is not None:
+        assert config.scheduler_config.max_num_batched_tokens == max_tokens
+    elif hidden_size == 1024:
+        assert config.scheduler_config.max_num_batched_tokens == 8192
+    else:
+        defaults, _ = EngineArgs.get_batch_defaults(1)
+        assert config.scheduler_config.max_num_batched_tokens == defaults.get(
+            UsageContext.OPENAI_API_SERVER,
+            SchedulerConfig.DEFAULT_MAX_NUM_BATCHED_TOKENS,
+        )
+
+    if hidden_size == 1024:
+        sizes = config.compilation_config.prefill_cudagraph_capture_token_sizes
+        if "prefill_cudagraph_capture_token_sizes" in compilation:
+            assert sizes == compilation["prefill_cudagraph_capture_token_sizes"]
+        else:
+            assert sizes == [
+                size
+                for size in (
+                    1,
+                    2,
+                    4,
+                    8,
+                    10,
+                    12,
+                    14,
+                    16,
+                    20,
+                    24,
+                    28,
+                    32,
+                    40,
+                    48,
+                    56,
+                    64,
+                    80,
+                    96,
+                    112,
+                    128,
+                    160,
+                    192,
+                    224,
+                    256,
+                    320,
+                    384,
+                    448,
+                    512,
+                    640,
+                    768,
+                    896,
+                    1024,
+                    1280,
+                    1536,
+                    1792,
+                    2048,
+                    2560,
+                    3072,
+                    3584,
+                    4096,
+                    4608,
+                    5120,
+                    5632,
+                    6144,
+                    6656,
+                    7168,
+                    7680,
+                    8192,
+                )
+                if size <= config.scheduler_config.max_num_batched_tokens
+            ]
+        assert config.compilation_config.decode_cudagraph_capture_request_sizes == [
+            size
+            for size in (
+                1,
+                2,
+                4,
+                8,
+                10,
+                12,
+                14,
+                16,
+                20,
+                24,
+                28,
+                32,
+                40,
+                48,
+                56,
+                64,
+            )
+            if size <= min(max_seqs, config.scheduler_config.max_num_batched_tokens)
+        ]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize(
+    "quant_format", [None, "float-quantized", "nvfp4-pack-quantized"]
+)
+def test_qwen35_08b_serving_defaults_follow_explicit_limits(tmp_path, quant_format):
+    text = Qwen3_5TextConfig(
+        hidden_size=1024,
+        intermediate_size=2048,
+        num_hidden_layers=24,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        head_dim=128,
+        vocab_size=128,
+    )
+    model = Qwen3_5Config(
+        text_config=text.to_dict(),
+        architectures=["Qwen3_5ForConditionalGeneration"],
+    )
+    if quant_format is not None:
+        model.quantization_config = {
+            "quant_method": "compressed-tensors",
+            "format": quant_format,
+            "config_groups": {},
+            "ignore": [],
+        }
+    model.save_pretrained(tmp_path)
+    args = {
+        "model": str(tmp_path),
+        "skip_tokenizer_init": True,
+        "dtype": "bfloat16",
+        "max_model_len": 32768,
+        "max_num_seqs": 64,
+    }
+
+    for requested, expected, last_size in (
+        (None, 8192, 8192),
+        (3000, 3000, 2560),
+        (10000, 10000, 9728),
+    ):
+        config = EngineArgs(
+            **args, max_num_batched_tokens=requested
+        ).create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+        assert config.scheduler_config.max_num_batched_tokens == expected
+        sizes = config.compilation_config.prefill_cudagraph_capture_token_sizes
+        assert sizes is not None
+        assert sizes[-1] == last_size
+        assert sizes[:8] == [1, 2, 4, 8, 10, 12, 14, 16]
+        assert 36 not in sizes and 72 not in sizes and 784 not in sizes
+        assert all(size <= expected for size in sizes)
+
+    short_context = {**args, "max_model_len": 1024, "max_num_seqs": 1}
+    config = EngineArgs(**short_context).create_engine_config(
+        usage_context=UsageContext.OPENAI_API_SERVER
+    )
+    assert config.scheduler_config.max_num_batched_tokens == 1024
+    short_sizes = config.compilation_config.prefill_cudagraph_capture_token_sizes
+    assert short_sizes is not None
+    assert short_sizes[-1] == 1024
+
+    explicit_sizes = [1, 16, 64]
+    explicit = EngineArgs(**args, cudagraph_capture_sizes=explicit_sizes)
+    config = explicit.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+    assert config.scheduler_config.max_num_batched_tokens == 8192
+    assert config.compilation_config.cudagraph_capture_sizes == explicit_sizes
+
+    explicit = EngineArgs(
+        **args, max_num_batched_tokens=3000, cudagraph_capture_sizes=explicit_sizes
+    )
+    config = explicit.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+    assert config.scheduler_config.max_num_batched_tokens == 3000
+    assert config.compilation_config.cudagraph_capture_sizes == explicit_sizes
+
+    explicit_cap = CompilationConfig(max_cudagraph_capture_size=64)
+    config = EngineArgs(**args, compilation_config=explicit_cap).create_engine_config(
+        usage_context=UsageContext.OPENAI_API_SERVER
+    )
+    assert config.compilation_config.max_cudagraph_capture_size == 64
+
+    explicit_prefill = CompilationConfig(prefill_cudagraph_capture_token_sizes=[1, 128])
+    config = EngineArgs(
+        **args, compilation_config=explicit_prefill
+    ).create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+    assert config.compilation_config.prefill_cudagraph_capture_token_sizes == [1, 128]
+    assert config.compilation_config.decode_cudagraph_capture_request_sizes == [
+        1,
+        2,
+        4,
+        8,
+        10,
+        12,
+        14,
+        16,
+        20,
+        24,
+        28,
+        32,
+        40,
+        48,
+        56,
+        64,
+    ]
+
+    explicit_split = CompilationConfig(
+        max_prefill_cudagraph_capture_tokens=1536,
+        decode_cudagraph_capture_request_sizes=[1, 16],
+    )
+    config = EngineArgs(**args, compilation_config=explicit_split).create_engine_config(
+        usage_context=UsageContext.OPENAI_API_SERVER
+    )
+    assert max(config.compilation_config.prefill_cudagraph_capture_token_sizes) == 1536
+    assert config.compilation_config.decode_cudagraph_capture_request_sizes == [1, 16]
 
 
 @pytest.mark.parametrize(

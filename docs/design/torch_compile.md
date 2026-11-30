@@ -262,6 +262,14 @@ vllm serve meta-llama/Llama-3.2-1B \
 
 Then it will only capture cudagraph for the specified sizes. It can be useful to have fine-grained control over the cudagraph capture.
 
+For Qwen3.5 0.8B models, when capture sizes or caps are not specified, the
+default prefill sizes are 1, 2, 4, followed by four sizes per power-of-two
+interval from 8 through 2048, and then sizes spaced by 512 up to
+`max_num_batched_tokens`. Sizes above the token budget are omitted. Default
+decode request counts use the same sizes up to `max_num_seqs`. Explicit sizes
+and caps take precedence. Capturing larger graphs can increase startup time and
+reduce the memory available for the KV cache.
+
 With model runner V2, `cudagraph_capture_sizes` and `max_cudagraph_capture_size` are deprecated. Two independent pairs set the graphs instead, and setting one never changes the other:
 
 - `prefill_cudagraph_capture_token_sizes` and `max_prefill_cudagraph_capture_tokens`, in **tokens**: graphs for batches with a prefill, and for any batch whose requests have different query lengths.

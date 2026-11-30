@@ -219,6 +219,36 @@ def test_compact_rejection_sampler(
     assert output.num_rejected.tolist() == expected_rejected
 
 
+def test_greedy_fast_path_respects_request_slot_reuse(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_HYBRID_NVFP4_LM_HEAD", True)
+    sampler, batch = _make_fast_path_sampler([0.0, 0.0])
+    params = sampler.get_vocab_parallel_sampling_params(batch)
+    assert params is not None and params[0] == "greedy"
+
+    sampler.add_request(1, SamplingParams(temperature=0, presence_penalty=0.2))
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
+
+    sampler.add_request(1, SamplingParams(temperature=0, logprobs=1))
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
+
+    sampler.add_request(1, SamplingParams(temperature=0))
+    params = sampler.get_vocab_parallel_sampling_params(batch)
+    assert params is not None and params[0] == "greedy"
+
+
+def test_greedy_seed_and_draft_eligibility_are_evaluated_per_batch(monkeypatch):
+    monkeypatch.setattr(envs, "VLLM_HYBRID_NVFP4_LM_HEAD", True)
+    sampler, batch = _make_fast_path_sampler([0.0, 0.0], explicit_seed=True)
+    params = sampler.get_vocab_parallel_sampling_params(batch)
+    assert params is not None and params[0] == "greedy"
+
+    batch.num_draft_tokens = 1
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
+    batch.num_draft_tokens = 0
+    monkeypatch.setattr(envs, "VLLM_HYBRID_NVFP4_LM_HEAD", False)
+    assert sampler.get_vocab_parallel_sampling_params(batch) is None
+
+
 @pytest.mark.parametrize(
     "hybrid_env",
     ["VLLM_HYBRID_MXFP4_LM_HEAD", "VLLM_HYBRID_MXFP8_LM_HEAD"],

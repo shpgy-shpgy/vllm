@@ -12,9 +12,85 @@ from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.worker.gpu import cp_utils
-from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.input_batch import (
+    InputBatch,
+    InputBuffers,
+    combine_sampled_and_draft_tokens,
+    prepare_pos_seq_lens,
+    prepare_single_decode_inputs,
+)
 
 DEVICE = current_platform.device_type
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Triton kernel requires CUDA, ROCm, or XPU",
+)
+@pytest.mark.parametrize("num_reqs", [1, 3, 16, 63, 64])
+def test_single_decode_inputs_match_existing_preparation(num_reqs: int):
+    """Decode inputs and padded metadata match the existing kernels exactly."""
+    torch.manual_seed(139)
+    device = torch.device(DEVICE)
+    max_reqs = 64
+    num_slots = 128
+    idx_mapping = torch.randperm(num_slots, device=device)[:num_reqs].to(torch.int64)
+    computed = torch.randint(0, 1000, (num_slots,), dtype=torch.int32, device=device)
+    # Include GPU states still inside a prefill: the input slot must be kept.
+    prefill_len = torch.randint(0, 1000, (num_slots,), dtype=torch.int32, device=device)
+    last_sampled = torch.randint(
+        0, 120000, (num_slots, 1), dtype=torch.int64, device=device
+    )
+    draft_tokens = torch.empty((num_slots, 0), dtype=torch.int64, device=device)
+    cu_logits = torch.arange(max_reqs + 1, dtype=torch.int32, device=device)
+    offsets = torch.minimum(cu_logits, torch.tensor(num_reqs, device=device))
+
+    original = InputBuffers(max_reqs, 128, device)
+    fused = InputBuffers(max_reqs, 128, device)
+    original.input_ids.fill_(-1)
+    fused.input_ids.fill_(-1)
+    original.positions.fill_(-1)
+    fused.positions.fill_(-1)
+    original.seq_lens.fill_(-1)
+    fused.seq_lens.fill_(-1)
+    original.query_start_loc.copy_(offsets)
+    fused.query_start_loc.fill_(-1)
+
+    prepare_pos_seq_lens(
+        idx_mapping,
+        original.query_start_loc,
+        computed,
+        original.positions,
+        original.seq_lens,
+    )
+    logits_indices = combine_sampled_and_draft_tokens(
+        original.input_ids,
+        idx_mapping,
+        last_sampled,
+        original.query_start_loc,
+        original.seq_lens,
+        prefill_len,
+        draft_tokens,
+        cu_logits[: num_reqs + 1],
+        num_reqs,
+        1,
+    )
+    prepare_single_decode_inputs(
+        fused.input_ids,
+        fused.positions,
+        fused.seq_lens,
+        fused.query_start_loc,
+        idx_mapping,
+        computed,
+        prefill_len,
+        last_sampled,
+    )
+
+    assert torch.equal(fused.input_ids, original.input_ids)
+    assert torch.equal(fused.positions, original.positions)
+    assert torch.equal(fused.seq_lens, original.seq_lens)
+    assert torch.equal(fused.query_start_loc, original.query_start_loc)
+    assert torch.equal(logits_indices, torch.arange(num_reqs, device=device))
 
 
 @pytest.mark.parametrize(

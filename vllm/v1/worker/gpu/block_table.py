@@ -259,6 +259,54 @@ class BlockTables:
         )
         return slot_mappings[:, :num_tokens_padded]
 
+    def gather_single_decode_tables_and_slots(
+        self,
+        idx_mapping: torch.Tensor,
+        positions: torch.Tensor,
+        num_reqs_padded: int,
+        num_tokens_padded: int,
+        embedding: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        """Prepare tables, slots and token embeddings for one-token decode.
+
+        The caller must exclude context parallelism, sliding-window groups,
+        prefill rows and speculative tokens.
+        """
+        assert self.num_kv_cache_groups > 0
+        num_reqs = idx_mapping.shape[0]
+        num_rows = max(num_reqs_padded, self._num_dirty_rows)
+        self._num_dirty_rows = num_reqs
+        embed_ids, embed_weight, embed_output = embedding
+        _gather_single_decode_tables_and_slots_kernel[
+            (self.num_kv_cache_groups, num_rows + 1)
+        ](
+            idx_mapping,
+            positions,
+            self.block_table_ptrs,
+            self.input_block_table_ptrs,
+            self.block_table_strides,
+            self.num_blocks.gpu,
+            self.num_blocks.gpu.stride(0),
+            self.block_sizes_tensor,
+            self.slot_mapping_enabled,
+            self.slot_mappings,
+            self.slot_mappings.stride(0),
+            self.slot_mappings.shape[1],
+            num_reqs,
+            num_rows,
+            embed_ids,
+            embed_weight,
+            embed_output,
+            PAD_ID=PAD_SLOT_ID,
+            TABLE_BLOCK_SIZE=128,
+            PAD_BLOCK_SIZE=1024,
+            EMBED_HIDDEN=embed_weight.shape[1],
+        )
+        return (
+            tuple(bt[:num_reqs_padded] for bt in self.input_block_tables),
+            self.slot_mappings[:, :num_tokens_padded],
+        )
+
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         # Fill the entire slot_mappings tensor, not just the first `num_tokens` entries.
         # This is because the padding logic is complex and kernels may access beyond
@@ -269,6 +317,83 @@ class BlockTables:
         # with the same memory address as that used during the model's forward pass,
         # rather than allocating a new tensor.
         return self.slot_mappings[:, :num_tokens]
+
+
+@triton.jit(
+    do_not_specialize=["num_reqs", "num_rows"],
+    do_not_specialize_on_alignment=["num_reqs", "num_rows"],
+)
+def _gather_single_decode_tables_and_slots_kernel(
+    idx_mapping_ptr,
+    positions_ptr,
+    src_block_table_ptrs,
+    dst_block_table_ptrs,
+    block_table_strides,
+    num_blocks_ptr,
+    num_blocks_stride,
+    block_sizes_ptr,
+    slot_mapping_enabled_ptr,
+    slot_mappings_ptr,
+    slot_mapping_stride,
+    max_num_tokens,
+    num_reqs,
+    num_rows,
+    embed_ids_ptr,
+    embed_weight_ptr,
+    embed_output_ptr,
+    PAD_ID: tl.constexpr,
+    TABLE_BLOCK_SIZE: tl.constexpr,
+    PAD_BLOCK_SIZE: tl.constexpr,
+    EMBED_HIDDEN: tl.constexpr,
+):
+    group_id = tl.program_id(0)
+    batch_idx = tl.program_id(1)
+    slot_ptr = slot_mappings_ptr + group_id * slot_mapping_stride
+
+    if batch_idx == num_rows:
+        for i in tl.range(num_reqs, max_num_tokens, PAD_BLOCK_SIZE):
+            offsets = i + tl.arange(0, PAD_BLOCK_SIZE)
+            tl.store(slot_ptr + offsets, PAD_ID, mask=offsets < max_num_tokens)
+        return
+
+    stride = tl.load(block_table_strides + group_id)
+    dst_ptr = _load_ptr(dst_block_table_ptrs + group_id, tl.int32) + batch_idx * stride
+    if batch_idx >= num_reqs:
+        for i in tl.range(0, stride, TABLE_BLOCK_SIZE):
+            offsets = i + tl.arange(0, TABLE_BLOCK_SIZE)
+            tl.store(dst_ptr + offsets, 0, mask=offsets < stride)
+        return
+
+    req_idx = tl.load(idx_mapping_ptr + batch_idx)
+    if group_id == 0:
+        token = tl.load(embed_ids_ptr + batch_idx)
+        column = tl.arange(0, triton.next_power_of_2(EMBED_HIDDEN))
+        values = tl.load(
+            embed_weight_ptr + token * EMBED_HIDDEN + column,
+            mask=column < EMBED_HIDDEN,
+            other=0,
+        )
+        tl.store(
+            embed_output_ptr + batch_idx * EMBED_HIDDEN + column,
+            values,
+            mask=column < EMBED_HIDDEN,
+        )
+
+    num_blocks = tl.load(num_blocks_ptr + group_id * num_blocks_stride + req_idx)
+    src_ptr = _load_ptr(src_block_table_ptrs + group_id, tl.int32) + req_idx * stride
+    for i in tl.range(0, num_blocks, TABLE_BLOCK_SIZE):
+        offsets = i + tl.arange(0, TABLE_BLOCK_SIZE)
+        block_ids = tl.load(src_ptr + offsets, mask=offsets < num_blocks, other=0)
+        tl.store(dst_ptr + offsets, block_ids, mask=offsets < num_blocks)
+
+    enabled = tl.load(slot_mapping_enabled_ptr + group_id)
+    slot_id = tl.full((), PAD_ID, tl.int64)
+    if enabled:
+        position = tl.load(positions_ptr + batch_idx)
+        block_size = tl.load(block_sizes_ptr + group_id)
+        block_id = tl.load(src_ptr + position // block_size)
+        slot_id = block_id * block_size + position % block_size
+    tl.store(slot_ptr + batch_idx, slot_id)
 
 
 @triton.jit(do_not_specialize=["num_reqs"])

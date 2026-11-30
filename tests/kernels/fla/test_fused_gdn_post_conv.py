@@ -152,6 +152,37 @@ def test_fused_post_conv_correctness(H, HV, K, V, L, apply_l2norm, output_g_exp,
     torch.testing.assert_close(fused_beta, ref_beta, atol=1e-4, rtol=1e-4)
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA libdevice")
+@pytest.mark.parametrize("L", [23, 256])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_fused_post_conv_exp_matches_separate_torch_exp(L, dtype):
+    """FlashInfer's fused gate must match the previous separate exp path."""
+    torch.manual_seed(74191)
+    H, HV, K, V = 16, 16, 128, 128
+    conv_output = torch.randn(L, 2 * H * K + HV * V, dtype=dtype, device="cuda")
+    a = torch.randn(L, HV, dtype=dtype, device="cuda")
+    b = torch.randn_like(a)
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn_like(A_log)
+    kwargs = dict(
+        conv_output=conv_output,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        num_k_heads=H,
+        head_k_dim=K,
+        head_v_dim=V,
+    )
+
+    reference = fused_post_conv_prep(**kwargs, output_g_exp=False)
+    fused = fused_post_conv_prep(**kwargs, output_g_exp=True)
+    for index in (0, 1, 2, 4):
+        torch.testing.assert_close(fused[index], reference[index], rtol=0, atol=0)
+    torch.testing.assert_close(fused[3], torch.exp(reference[3]), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("L", [1, 64, 256])
 def test_fused_post_conv_sanity(L):
     """Sanity checks: no NaN, unit-norm q/k, beta in (0,1)."""

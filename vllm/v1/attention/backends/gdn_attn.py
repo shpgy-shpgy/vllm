@@ -207,6 +207,8 @@ class GDNAttentionMetadata:
     prefill_has_initial_state: torch.Tensor | None = None
     # A conservative host-side proof for the non-speculative prefill rows.
     prefill_all_have_initial_state: bool = False
+    # Scratch is shared only within this forward, on the model's CUDA stream.
+    prefill_scratch: dict[tuple[object, ...], tuple[torch.Tensor, ...]] | None = None
     aiter_prefill_metadata: object | None = None
 
     # The following attributes are for triton implementation of causal_conv1d

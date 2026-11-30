@@ -608,6 +608,19 @@ class TestVllmConfigureLogging:
                 _ = envs.VLLM_CONFIGURE_LOGGING
 
 
+def test_disabled_qwen35_exact_image_graph_preserves_compile_factors(monkeypatch):
+    name = "VLLM_QWEN35_EXACT_IMAGE_GRAPH"
+    monkeypatch.delenv(name, raising=False)
+    baseline = envs.compile_factors()
+    assert name not in baseline
+    monkeypatch.setenv(name, "1")
+    enabled = envs.compile_factors()
+    assert enabled[name] is True
+    assert {key: value for key, value in enabled.items() if key != name} == baseline
+    monkeypatch.setenv(name, "0")
+    assert envs.compile_factors() == baseline
+
+
 def test_disabled_mach_adapters_preserve_baseline_compile_factors(monkeypatch):
     names = {
         name

@@ -7,6 +7,10 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+    VocabParallelEmbedding,
+)
 from vllm.v1.attention.backends.utils import compute_mm_prefix_ranges
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -93,6 +97,37 @@ class DefaultModelState(ModelState):
         if self.supports_mm_inputs:
             return self.encoder_runner.inputs_embeds[:num_tokens]
         return self.inputs_embeds[:num_tokens]
+
+    def get_decode_embedding_weight(self) -> torch.Tensor | None:
+        if (
+            not self.supports_mm_inputs
+            or self.prompt_embeds_state is not None
+            or self.mm_pruner is not None
+            or self.encoder_runner.is_realtime
+            or getattr(self.model, "_has_oov_mm_tokens", False)
+        ):
+            return None
+        language_model = getattr(self.model, "language_model", None)
+        text_model = getattr(language_model, "model", None)
+        embedding = getattr(text_model, "embed_tokens", None)
+        if (
+            not isinstance(embedding, VocabParallelEmbedding)
+            or type(embedding.quant_method) is not UnquantizedEmbeddingMethod
+            or embedding.tp_size != 1
+        ):
+            return None
+        weight = embedding.weight
+        output = self.encoder_runner.inputs_embeds
+        if (
+            weight.ndim != 2
+            or weight.dtype != output.dtype
+            or weight.shape[1] != output.shape[1]
+            or weight.numel() >= 2**31
+            or not weight.is_contiguous()
+            or not output.is_contiguous()
+        ):
+            return None
+        return weight
 
     def prepare_inputs_embeds(
         self,

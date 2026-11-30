@@ -184,6 +184,66 @@ def test_block_tables_skip_custom_slot_mapping_groups():
     ]
 
 
+@pytest.mark.parametrize("num_reqs", [1, 3, 5, 8])
+def test_single_decode_fusion_matches_tables_slots_and_embeddings(num_reqs: int):
+    """The fused decode path preserves nonempty tables and padded buffers."""
+    device = torch.device("cuda")
+    tables = [
+        BlockTables(
+            block_sizes=[4, 16],
+            max_num_reqs=8,
+            max_num_batched_tokens=32,
+            max_num_blocks_per_group=[8, 8],
+            device=device,
+            slot_mapping_enabled=[False, True],
+        )
+        for _ in range(2)
+    ]
+    for table in tables:
+        for req in range(8):
+            table.append_block_ids(
+                req,
+                (list(range(1 + req, 9 + req)), list(range(20 + req, 28 + req))),
+                overwrite=True,
+            )
+        table.apply_staged_writes()
+        for view in table.get_dummy_block_tables(8):
+            view.fill_(99)
+        table.slot_mappings.fill_(42)
+
+    idx = torch.tensor([7, 2, 0, 5, 1, 6, 4, 3], dtype=torch.int64, device=device)[
+        :num_reqs
+    ]
+    positions = torch.tensor([0, 16, 31, 47, 63, 79, 95, 111], device=device)[:num_reqs]
+    offsets = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
+    token_ids = torch.tensor(
+        [1, 17, 31, 9, 3, 6, 12, 25], dtype=torch.int32, device=device
+    )[:num_reqs]
+    weight = torch.randn((64, 1024), dtype=torch.bfloat16, device=device)
+    expected_embed = torch.full((8, 1024), -2, dtype=torch.bfloat16, device=device)
+    actual_embed = torch.full_like(expected_embed, -2)
+    padded = min(num_reqs + 2, 8)
+
+    expected_tables = tables[0].gather_block_tables(idx, padded)
+    expected_slots = tables[0].compute_slot_mappings(idx, offsets, positions, padded)
+    expected_embed[:num_reqs].copy_(
+        torch.nn.functional.embedding(token_ids.long(), weight)
+    )
+    actual_tables, actual_slots = tables[1].gather_single_decode_tables_and_slots(
+        idx, positions, padded, padded, (token_ids, weight, actual_embed)
+    )
+
+    assert torch.equal(actual_embed, expected_embed)
+    assert torch.equal(actual_slots, expected_slots)
+    assert torch.equal(tables[1].slot_mappings, tables[0].slot_mappings)
+    for actual, expected in zip(actual_tables, expected_tables):
+        assert torch.equal(actual, expected)
+    for actual, expected in zip(
+        tables[1].input_block_tables, tables[0].input_block_tables
+    ):
+        assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("cp_rank", range(4))
 def test_dcp_slot_mapping_only_shards_sharded_groups(cp_rank: int):
     """Only sharded groups use DCP interleave in logical-block coordinates."""

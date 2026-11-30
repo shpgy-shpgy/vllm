@@ -390,6 +390,66 @@ def _prepare_pos_seq_lens_kernel(
         tl.store(pos_ptr + start + block, pos, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_reqs"], do_not_specialize_on_alignment=["num_reqs"])
+def _prepare_single_decode_inputs_kernel(
+    input_ids_ptr,
+    pos_ptr,
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    idx_mapping_ptr,
+    num_computed_tokens_ptr,
+    prefill_len_ptr,
+    last_sampled_tokens_ptr,
+    num_reqs,
+    max_num_reqs: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK_SIZE)
+    active = offsets < num_reqs
+    req_state_idx = tl.load(idx_mapping_ptr + offsets, mask=active, other=0)
+    computed = tl.load(num_computed_tokens_ptr + req_state_idx, mask=active, other=0)
+    prefill_len = tl.load(prefill_len_ptr + req_state_idx, mask=active, other=0)
+    token = tl.load(last_sampled_tokens_ptr + req_state_idx, mask=active, other=0)
+    tl.store(input_ids_ptr + offsets, token, mask=active & (computed >= prefill_len))
+    tl.store(pos_ptr + offsets, computed, mask=active)
+    tl.store(
+        seq_lens_ptr + offsets,
+        tl.where(active, computed + 1, 0),
+        mask=offsets < max_num_reqs,
+    )
+    tl.store(
+        query_start_loc_ptr + offsets,
+        tl.minimum(offsets, num_reqs),
+        mask=offsets <= max_num_reqs,
+    )
+
+
+def prepare_single_decode_inputs(
+    input_ids: torch.Tensor,
+    pos: torch.Tensor,
+    seq_lens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    prefill_len: torch.Tensor,
+    last_sampled_tokens: torch.Tensor,
+) -> None:
+    max_num_reqs = seq_lens.shape[0]
+    _prepare_single_decode_inputs_kernel[(1,)](
+        input_ids,
+        pos,
+        seq_lens,
+        query_start_loc,
+        idx_mapping,
+        num_computed_tokens,
+        prefill_len,
+        last_sampled_tokens,
+        idx_mapping.shape[0],
+        max_num_reqs,
+        BLOCK_SIZE=triton.next_power_of_2(max_num_reqs + 1),
+    )
+
+
 def prepare_pos_seq_lens(
     idx_mapping: torch.Tensor,
     query_start_loc: torch.Tensor,

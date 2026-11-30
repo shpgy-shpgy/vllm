@@ -608,10 +608,11 @@ class CompilationConfig:
     supported/tested to work."""
 
     # Vision encoder CUDA graph
-    cudagraph_mm_encoder: bool = False
+    cudagraph_mm_encoder: bool | None = None
     """Enable CUDA graph capture for multimodal encoder (ViT).
     When enabled, captures full encoder forward as CUDA graph
-    for each token budget level."""
+    for each token budget level. None selects a model-specific default;
+    explicitly set False to disable it."""
 
     encoder_cudagraph_token_budgets: list[int] = field(default_factory=list)
     """Token budget levels for encoder CUDA graph capture.

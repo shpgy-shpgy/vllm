@@ -13,7 +13,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByTy
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
+from vllm.v1.attention.backends.gdn_attn import (
+    GDNAttentionMetadata,
+    GDNAttentionMetadataBuilder,
+)
 from vllm.v1.attention.backends.mamba2_attn import (
     Mamba2AttentionMetadata,
     Mamba2AttentionMetadataBuilder,
@@ -158,6 +161,25 @@ class MambaHybridModelState(DefaultModelState):
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
         parallel = vllm_config.parallel_config
+        # A single forward stream can reuse post-convolution outputs across layers.
+        # Limit the default to the Qwen3.5 0.8B size validated here.
+        self._reuse_gdn_prefill_scratch = (
+            self._align_mode
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and model_type in ("qwen3_5", "qwen3_5_text")
+            and hidden_size == 1024
+            and model_config.dtype == torch.bfloat16
+            and vllm_config.num_speculative_tokens == 0
+            and parallel.tensor_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.enable_dbo
+            and not self._use_flashinfer_replayssm
+            and self.recoverssm is None
+        )
         self._skip_non_spec_postprocess = (
             self._align_mode
             and current_platform.is_cuda()
@@ -495,6 +517,23 @@ class MambaHybridModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
         )
+        if (
+            self._reuse_gdn_prefill_scratch
+            and input_batch.has_prefill
+            and not for_capture
+        ):
+            scratch: dict[tuple[object, ...], tuple[torch.Tensor, ...]] = {}
+            for groups in attn_groups:
+                for group in groups:
+                    if not group.layer_names:
+                        continue
+                    metadata = attn_metadata.get(group.layer_names[0])
+                    if (
+                        isinstance(metadata, GDNAttentionMetadata)
+                        and metadata.num_prefills
+                        and metadata.spec_sequence_masks is None
+                    ):
+                        metadata.prefill_scratch = scratch
         if self._use_flashinfer_replayssm:
             self._replayssm_query_start_loc = None
             mamba_metadata = next(
