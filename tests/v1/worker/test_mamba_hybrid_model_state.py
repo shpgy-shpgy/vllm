@@ -21,6 +21,7 @@ from tests.v1.attention.utils import (
 )
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.parallel import ParallelConfig
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -576,6 +577,7 @@ def test_gdn_fusion_model_admission(monkeypatch, case, expected):
         quantization_config=None if case == "bf16" else quant,
     )
     config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
         cache_config=SimpleNamespace(
             mamba_cache_mode="none" if case == "non_align" else "align",
             use_kda_recoverssm=False,
@@ -619,6 +621,7 @@ def test_gdn_fusion_model_admission(monkeypatch, case, expected):
     )
     assert state._gdn_index_fusion_supported is expected
     assert state._gdn_index_fusion_enabled is expected
+    assert state._skip_non_spec_postprocess is (case == "nvfp4")
 
 
 def test_gdn_aligned_indices_do_not_leak_into_mixed_batch(monkeypatch):
@@ -633,7 +636,9 @@ def test_gdn_aligned_indices_do_not_leak_into_mixed_batch(monkeypatch):
     state._use_flashinfer_replayssm = False
     state.recoverssm = None
     mamba_spec = SimpleNamespace(block_size=16, num_speculative_blocks=0)
-    state._get_mamba_group_info = Mock(return_value=([0, 1, 2], mamba_spec))
+    monkeypatch.setattr(
+        state, "_get_mamba_group_info", Mock(return_value=([0, 1, 2], mamba_spec))
+    )
     indices = torch.arange(12, dtype=torch.int32).reshape(3, 4, 1)
     builders = [object.__new__(GDNAttentionMetadataBuilder) for _ in range(3)]
     for builder in builders:

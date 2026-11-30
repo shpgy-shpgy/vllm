@@ -41,9 +41,6 @@ from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
     get_mamba_prefill_checkpoint_grid,
 )
-from vllm.model_executor.layers.mamba.checkpoint import (
-    MambaPrefillCheckpointExporter,
-)
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -103,7 +100,6 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadata,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
-from vllm.v1.worker.workspace import current_workspace_manager
 
 # Optional ROCm AITER Triton kernels for the GDN decode path.
 # Availability is checked centrally via rocm_aiter_ops; the actual function
@@ -1007,9 +1003,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             self._max_num_batched_tokens = (
                 vllm_config.scheduler_config.max_num_batched_tokens
             )
-            self._checkpoint_exporter = MambaPrefillCheckpointExporter(
-                state_len=self.conv_kernel_size - 1
-            )
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
@@ -1760,9 +1753,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if self._prefill_kernels_warmed_up:
             return
         self._prefill_kernels_warmed_up = True
-        if self._exports_checkpoints:
-            # Size the workspace while profiling; it is locked afterwards.
-            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
 
         device = qkv_or_qkvz.device
         dtype = qkv_or_qkvz.dtype
@@ -1895,10 +1885,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         g = torch.exp(g.to(torch.float32))
         checkpoint_buffers: list[torch.Tensor | None] = [None]
         if self._exports_checkpoints:
-            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
-                self._checkpoint_buffer_spec
+            # Include the maximum batch-owned checkpoint scratch in the profile.
+            shape, dtype = self._checkpoint_buffer_spec
+            checkpoint_buffers.append(
+                torch.empty(shape, dtype=dtype, device=q.device)[:1]
             )
-            checkpoint_buffers.append(state_checkpoints[:1])
         cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
         checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
         for use_cp, state_checkpoints in itertools.product(
@@ -2413,19 +2404,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and state_indices.is_contiguous()
         )
         if indexed:
-            zero_uninitialized_states(ssm_state, state_indices, has_initial_state)
+            # A captured graph must retain the device-side mask for replay.
+            if (
+                not attn_metadata.prefill_all_have_initial_state
+                or torch.cuda.is_current_stream_capturing()
+            ):
+                zero_uninitialized_states(ssm_state, state_indices, has_initial_state)
             initial_state = ssm_state
         else:
             initial_state = gather_initial_states(
                 ssm_state, state_indices, has_initial_state
             )
 
-        state_checkpoints = None
-        if plan is not None:
-            (workspace,) = current_workspace_manager().get_simultaneous(
-                self._checkpoint_buffer_spec
-            )
-            state_checkpoints = workspace[: plan.num_checkpoints]
         core_out, final_state = fi_chunk_gated_delta_rule(
             q=q,
             k=k,
@@ -2437,7 +2427,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens=attn_metadata.prefill_query_start_loc,
             use_qk_l2norm_in_kernel=False,
             output=output,
-            state_checkpoints=state_checkpoints,
+            state_checkpoints=plan.states if plan is not None else None,
             checkpoint_cu_starts=plan.cu_starts if plan is not None else None,
             checkpoint_every_n_tokens=plan.every_n_tokens if plan is not None else 0,
             state_indices=state_indices if indexed else None,
@@ -2449,14 +2439,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return core_out, final_state
         assert attn_metadata.checkpoint is not None
         assert conv_input is not None
-        self._checkpoint_exporter.export(
-            attn_metadata.checkpoint,
-            raw_qkv=conv_input,
-            conv_state=conv_state,
-            recurrent_checkpoint=state_checkpoints,
-            recurrent_state=ssm_state,
-            cu_seqlens=plan.export_query_start_loc,
-            recurrent_rows=plan.rows,
+        plan.export(
+            conv_input, conv_state, ssm_state, attn_metadata.checkpoint.state_indices
         )
         return core_out, final_state
 

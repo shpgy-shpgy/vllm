@@ -432,3 +432,110 @@ All 4,840 scored requests succeeded with zero preemptions. The hybrid greedy
 head returned token IDs in all 211,739 scored sampling steps. Raw requests,
 prompt hashes, server settings and per-round results are in
 `/data/lxy/qwen034-shared1k-phAmEQ/`.
+
+## Preparing GDN checkpoints before the forward pass
+
+The FlashInfer GDN metadata builder now prepares the checkpoint export once
+for a batch with an internal prefill checkpoint. It computes the end of each
+convolution window in the original input, selects the corresponding row of
+FlashInfer's recurrent states and sizes the export grid. A single transfer
+carries those source indices and FlashInfer's cumulative checkpoint counts.
+The plan owns an FP32 scratch buffer sized for the states this batch emits.
+
+Each GDN layer submits a write on the model stream immediately after
+FlashInfer produces that layer's states. The write uses the current cache
+group's destination pages. Stream ordering lets the next layer reuse the
+scratch. Batches in flight have separate plans. Pure decode skips this path.
+
+We compared against `027a069ad5` on the same RTX 5090 with Qwen3.5-2B
+MXFP8, TP1, BF16 SSM, prefix caching, MRV2, greedy K128 hybrid head and
+MTP disabled. Across 64 shape-matched random-input mixed steps, thread CPU
+time for the 18 export calls fell from 0.969 to 0.609 ms per step. Preparing
+the new plan took 0.053 ms once per step. Inclusive FlashInfer GDN prefill
+time across the layers fell from 6.324 to 5.757 ms and inclusive
+`execute_model` CPU time from 17.958 to 17.761 ms. These timers are nested.
+
+The table gives the elapsed interval between successive GPU-stream completion
+events, including idle time. Two fixed cohorts matched on all step shapes
+and graph modes. The pure-prefill measurement used 192 requests of 3,000
+input tokens and one output token per round. The mixed and pure-decode
+measurements used 64 requests of 3,000 input and 1,000 output tokens.
+
+| Step | Steps per version | Baseline (ms) | Prepared (ms) |
+| --- | ---: | ---: | ---: |
+| One prefill row | 384 | 17.252 | 17.223 |
+| Two prefill rows | 192 | 17.711 | 17.704 |
+| Prefill with decode | 208 | 20.332 | 20.178 |
+| Decode only | 1,998 | 4.078 | 4.078 |
+
+The serving runs used concurrency 64, 320 scored requests per round and two
+rounds per workload per version. Both versions used the same 3,000-token
+inputs and generated 1,000 tokens per request with zero preemptions. The
+shared-prefix run primed the 1,000-token prefix before timing. Every scored
+request reused 960 tokens. Throughput is total output tokens divided by
+total elapsed time across rounds. Step timers and CUPTI were disabled.
+
+| Prompt | Baseline (output tok/s) | Prepared (output tok/s) | Change | Mean TTFT, baseline → prepared (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Random, zero hits | 10,480.02 | 10,525.01 | +0.43% | 344.4 → 335.2 |
+| Shared 1,000 tokens | 12,150.61 | 12,258.21 | +0.89% | 287.9 → 271.3 |
+
+All 36 greedy output sequences in the checkpoint regression workload matched
+the baseline token for token under the corresponding cache condition. Sixteen
+of those requests reused 2,880 tokens after a mixed batch. Both versions
+showed a cold-versus-repeat difference for the same 321-token boundary case
+and for one of eight batched 3,000-token prompts.
+
+CUPTI traces on the same GPU used the preceding study's baseline and
+matched each mixed step by scheduled shape and prompt hash. Across 208
+random-input mixed steps, mean GPU idle time fell from 6.451 to 5.462 ms,
+including a drop from 5.302 to 4.507 ms spent idle before submission.
+Across 146 shared-prefix mixed steps, GPU idle time fell from 6.506 to
+5.998 ms and idle before submission from 5.383 to 5.035 ms. Active GPU
+time averaged 17.523 → 17.297 ms and 17.374 → 17.149 ms respectively.
+The checkpoint write kernels themselves took 0.029 → 0.026 ms per random
+mixed step and 0.032 → 0.028 ms per shared-prefix mixed step. Profiling
+increases submission gaps, so the separate serving runs above quantify
+the throughput effect.
+
+Launch commands, traces, request hashes and `prepared-summary.json` are
+in `/data/lxy/qwen034-prepared-checkpoints-xpI35T/`.
+
+## Skipping redundant indexed GDN state initialization
+
+For non-speculative FlashInfer GDN prefills, the metadata builder can prove
+from exact CPU prefill lengths that every prefill row already has recurrent
+state. On the indexed BF16 state-pool path, those batches skip the per-layer
+kernel that would otherwise check the GPU mask and write no values. Cold or
+mixed-initialization batches keep the existing kernel. During CUDA Graph
+capture the kernel is always retained, so replay reads the current GPU mask.
+
+On one RTX 5090, Qwen3.5-2B MXFP8 served 3,000-token prompts and exactly
+1,000 output tokens at concurrency 64, with TP1, BF16 SSM, FlashInfer,
+prefix caching, a 2,048-token prefill budget and the greedy K128 hybrid head.
+Each condition ran two rounds of 320 requests, reversing both the input and
+implementation order. The shared-prefix condition primed 1,000 tokens and
+reused 960 per request; random prompts had no hits. There were no preemptions.
+
+The control and optimized runs used one server. A worker probe switched the
+GDN metadata builder and prefill function between the original methods from
+`f2d667a4c0` and the modified methods. Both paths carried the same probe
+wrapper. Throughput pools completion tokens over the two elapsed durations.
+
+| Workload | Original output tok/s | Optimized output tok/s | Change | Mean TTFT, original → optimized (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Random, no hits | 10,677.12 | 10,718.91 | +0.39% | 319.87 → 316.14 |
+| Shared prefix, 960-token hits | 12,402.14 | 12,518.17 | +0.94% | 264.75 → 259.35 |
+
+All 640 shared-prefix response texts matched their paired control. For random
+inputs, 639 of 640 matched. Repeating the differing random batch produced both
+observed texts with either implementation: the baseline and optimized
+versions exchanged which text they produced. In serial tests, that prompt
+and two other prompts with batch-level differences produced identical token
+IDs across implementations for cold, repeated and sibling requests.
+Diagnostic runs checked 990 eligible batch metadata instances against the
+live GPU mask and found no disagreement. A CUDA Graph replay test also changed
+the mask after capture and verified that the required state was zeroed.
+
+The benchmark scripts, per-request hashes, mask checks and test log are in
+`/data/luyufan/serving_benchmark/results/gdn_zero_skip_20261119_x9n0Tp/`.

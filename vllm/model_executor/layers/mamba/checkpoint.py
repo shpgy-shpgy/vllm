@@ -289,7 +289,9 @@ def store_cache_checkpoints_kernel(
         )
         width_idx = cols // STATE_LEN
         history_idx = cols % STATE_LEN
-        checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
+        checkpoint_end = checkpoint_offset
+        if query_start_loc_ptr is not None:
+            checkpoint_end += tl.load(query_start_loc_ptr + seq_idx)
         token_idx = checkpoint_end - STATE_LEN + history_idx
         if HAS_TOKEN_MAP:
             token_idx = tl.load(token_indices_ptr + token_idx, mask=valid_conv, other=0)
@@ -321,3 +323,50 @@ def store_cache_checkpoints_kernel(
             recurrent,
             mask=valid_recurrent,
         )
+
+
+@triton.jit
+def store_gdn_checkpoints_kernel(
+    raw_qkv,
+    conv_state,
+    checkpoints,
+    recurrent_state,
+    source_rows,
+    state_indices,
+    QKV_STRIDES: tl.constexpr,
+    CONV_STRIDES: tl.constexpr,
+    PAGE_STRIDE: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    WIDTH: tl.constexpr,
+    ROW_SIZE: tl.constexpr,
+    NULL_IDX: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # source_rows contains absolute conv ends followed by FlashInfer state rows.
+    store_cache_checkpoints_kernel(
+        raw_qkv,
+        conv_state,
+        checkpoints,
+        recurrent_state,
+        None,
+        source_rows,
+        state_indices,
+        source_rows + tl.num_programs(0),
+        None,
+        QKV_STRIDES[0],
+        QKV_STRIDES[1],
+        CONV_STRIDES[0],
+        CONV_STRIDES[1],
+        CONV_STRIDES[2],
+        ROW_SIZE,
+        PAGE_STRIDE,
+        1,
+        STATE_LEN=STATE_LEN,
+        WIDTH=WIDTH,
+        RECURRENT_ROW_SIZE=ROW_SIZE,
+        NULL_STATE_IDX=NULL_IDX,
+        HAS_RECURRENT=True,
+        HAS_RECURRENT_ROWS=True,
+        HAS_TOKEN_MAP=False,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )

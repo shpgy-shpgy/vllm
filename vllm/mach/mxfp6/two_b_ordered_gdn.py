@@ -19,7 +19,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 # Includes the 3D normalization and indexed BF16 prefill state-pool paths.
 # The wrappers materialize pending state before delegating to that prefill.
-GDN_SHA = "114602bee9080e23951e7130a026735e386ab9d732efc3b0cb357fa49c579dfe"
+GDN_SHA = "b8bfb09b83a41e686fb73d67e9b0317dfa86ce842589dba640c500a2fd8f2ccd"
 # vllm-shpgy carries the request-deadline/cancellation cleanup in the runner;
 # keep the lifecycle guard pinned to that exact local source revision.
 RUNNER_SHA = "f0e99de7301c4a3435711eb395840584b538b3c57b1d4e8581417ab362fd3995"

@@ -13,7 +13,10 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointBuilder,
     MambaPrefillCheckpointMetadata,
+    store_gdn_checkpoints_kernel,
 )
+from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -62,15 +65,88 @@ def plan_flashinfer_checkpoints(
     return every_n_tokens, cu_starts, rows
 
 
-@dataclass
+@dataclass(frozen=True)
 class GDNFlashInferCheckpointPlan:
+    """Shared FlashInfer scratch and export geometry for one checkpointed batch."""
+
+    BLOCK_SIZE = 512
+
     every_n_tokens: int
-    num_checkpoints: int
     cu_starts: torch.Tensor
-    # Offsets into the original conv input, including any leading decode tokens.
-    export_query_start_loc: torch.Tensor
-    # Per checkpoint row, its state among the ``num_checkpoints`` emitted.
-    rows: torch.Tensor
+    source_rows: torch.Tensor
+    states: torch.Tensor
+    grid: tuple[int, int]
+    state_len: int
+    width: int
+    row_size: int
+
+    @classmethod
+    def build(
+        cls,
+        offsets: list[int],
+        query_lens: list[int],
+        num_decode_tokens: int,
+        spec: MambaSpec,
+        num_spec: int,
+        device: torch.device,
+    ) -> "GDNFlashInferCheckpointPlan":
+        every_n, cu_starts, rows = plan_flashinfer_checkpoints(offsets, query_lens)
+        conv_shape, state_shape = spec.shapes
+        width, conv_window = (
+            conv_shape if is_conv_state_dim_first() else conv_shape[::-1]
+        )
+        state_len = conv_window - num_spec
+        row_size = math.prod(state_shape)
+
+        # The conv input still includes peeled decode tokens. FlashInfer runs
+        # only the trailing prefill rows. Pack both sets of indices in one H2D.
+        ends = []
+        start = num_decode_tokens
+        for offset, length in zip(offsets, query_lens, strict=True):
+            assert offset == 0 or offset >= state_len
+            ends.append(start + offset if offset else 0)
+            start += length
+        packed = async_tensor_h2d(cu_starts + ends + rows, device, torch.int64)
+
+        # Forward layers reuse this scratch in stream order. Separate in-flight
+        # batch plans own separate storage.
+        states = torch.empty(
+            (cu_starts[-1], *state_shape), dtype=torch.float32, device=device
+        )
+        return cls(
+            every_n_tokens=every_n,
+            cu_starts=packed[: len(cu_starts)],
+            source_rows=packed[len(cu_starts) :],
+            states=states,
+            grid=(len(rows), cdiv(max(width * state_len, row_size), cls.BLOCK_SIZE)),
+            state_len=state_len,
+            width=width,
+            row_size=row_size,
+        )
+
+    def export(
+        self,
+        raw_qkv: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+        state_indices: torch.Tensor,
+    ) -> None:
+        store_gdn_checkpoints_kernel[self.grid](
+            raw_qkv,
+            conv_state,
+            self.states,
+            recurrent_state,
+            self.source_rows,
+            state_indices,
+            raw_qkv.stride(),
+            conv_state.stride(),
+            recurrent_state.stride(0),
+            self.state_len,
+            self.width,
+            self.row_size,
+            NULL_BLOCK_ID,
+            self.BLOCK_SIZE,
+        )
 
 
 class GDNAttentionBackend(AttentionBackend):
@@ -129,6 +205,8 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    # A conservative host-side proof for the non-speculative prefill rows.
+    prefill_all_have_initial_state: bool = False
     aiter_prefill_metadata: object | None = None
 
     # The following attributes are for triton implementation of causal_conv1d
@@ -185,7 +263,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # backend export checkpoints their own way.
         checkpoint_alignment = kv_cache_spec.prefill_checkpoint_alignment
         self.plan_flashinfer_checkpoints = (
-            self.gdn_prefill_backend == "flashinfer"
+            type(self) is GDNAttentionMetadataBuilder
+            and self.gdn_prefill_backend == "flashinfer"
             and checkpoint_alignment is not None
             and checkpoint_alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT == 0
         )
@@ -564,8 +643,23 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
+        prefill_all_have_initial_state = False
         aiter_prefill_metadata: object | None = None
         if num_prefills > 0:
+            if (
+                type(self) is GDNAttentionMetadataBuilder
+                and self.gdn_prefill_backend == "flashinfer"
+                and self.num_spec == 0
+                and spec_sequence_masks is None
+                and m.seq_lens_cpu_upper_bound is not None
+            ):
+                # The CPU bound is exact for non-speculative prefill rows.
+                seq_ends = m.seq_lens_cpu_upper_bound.numpy()
+                query_starts = query_start_loc_cpu.numpy()
+                prefill_all_have_initial_state = all(
+                    seq_ends[row] > query_starts[row + 1] - query_starts[row]
+                    for row in range(num_decodes, num_decodes + num_prefills)
+                )
             # In a mixed non-spec batch, decodes are peeled off to the recurrent
             # kernel (decode-first front slice), so build chunk metadata from the
             # rebased prefill-only cu_seqlens; otherwise use the full non-spec one.
@@ -636,10 +730,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if num_prefills > 0:
             # A peeled one-token decode cannot contain an internal checkpoint.
             # Keep KDA's checkpoint metadata in its native full-batch layout.
-            if (
-                self.plan_flashinfer_checkpoints
-                and type(self) is GDNAttentionMetadataBuilder
-            ):
+            if self.plan_flashinfer_checkpoints:
                 first_checkpoint_row = num_decodes
             request_rows = list(range(first_checkpoint_row, m.num_reqs))
             if spec_sequence_masks_cpu is not None:
@@ -650,21 +741,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if checkpoint is not None and self.plan_flashinfer_checkpoints:
             assert checkpoint.offsets is not None
             assert checkpoint.query_lens is not None
-            # The prefill kernel runs the trailing checkpoint rows.
-            num_prefill_rows = prefill_query_start_loc_cpu.shape[0] - 1
-            every_n_tokens, cu_starts, rows = plan_flashinfer_checkpoints(
-                checkpoint.offsets, checkpoint.query_lens[-num_prefill_rows:]
-            )
-            plan = async_tensor_h2d(
-                cu_starts + rows, query_start_loc.device, torch.int64
-            )
-            assert non_spec_query_start_loc is not None
-            flashinfer_checkpoint_plan = GDNFlashInferCheckpointPlan(
-                export_query_start_loc=non_spec_query_start_loc[first_checkpoint_row:],
-                every_n_tokens=every_n_tokens,
-                num_checkpoints=cu_starts[-1],
-                cu_starts=plan[: len(cu_starts)],
-                rows=plan[len(cu_starts) :],
+            flashinfer_checkpoint_plan = GDNFlashInferCheckpointPlan.build(
+                checkpoint.offsets,
+                checkpoint.query_lens,
+                num_decode_tokens,
+                self.kv_cache_spec,
+                self.num_spec,
+                query_start_loc.device,
             )
 
         # Function code counted on either presency non-spec decode or spec decode,
@@ -758,6 +841,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
+            prefill_all_have_initial_state=prefill_all_have_initial_state,
             aiter_prefill_metadata=aiter_prefill_metadata,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,

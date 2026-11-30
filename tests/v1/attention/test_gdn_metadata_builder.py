@@ -17,6 +17,7 @@ from tests.v1.attention.utils import (
 )
 from vllm.config import SpeculativeConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionBackend,
@@ -379,6 +380,31 @@ def _build_non_spec(
     return builder, common, builder.build(0, common)
 
 
+@pytest.mark.parametrize(
+    ("prefill_ends", "expected"),
+    [([384, 256], True), ([64, 256], False), ([64, 128], False)],
+)
+def test_indexed_prefill_proves_all_initial_states_on_cpu(prefill_ends, expected):
+    batch = BatchSpec(seq_lens=[100, *prefill_ends], query_lens=[1, 64, 128])
+    builder, common, _ = _build_non_spec(batch, [False, True, True])
+    builder.gdn_prefill_backend = "flashinfer"
+    metadata = builder.build(0, common)
+
+    assert metadata.prefill_all_have_initial_state is expected
+    assert metadata.prefill_has_initial_state.tolist() == [
+        end > query_len for end, query_len in zip(prefill_ends, [64, 128])
+    ]
+
+
+def test_indexed_prefill_keeps_zeroing_with_speculation():
+    batch = BatchSpec(seq_lens=[100, 384], query_lens=[1, 64])
+    builder, common, _ = _build_non_spec(batch, [False, True])
+    builder.gdn_prefill_backend = "flashinfer"
+    builder.num_spec = 1
+
+    assert not builder.build(0, common).prefill_all_have_initial_state
+
+
 @pytest.mark.parametrize("full_cuda_graph", [False, True])
 def test_precomputed_state_indices_and_fallback(full_cuda_graph: bool):
     batch = BatchSpec(seq_lens=[40, 30, 20], query_lens=[1, 1, 1])
@@ -576,8 +602,10 @@ def _create_checkpoint_builder_and_batch(
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
     mamba_spec = MambaSpec(
         block_size=64,
-        shapes=((16, 64),),
-        dtypes=(torch.float16,),
+        shapes=MambaStateShapeCalculator.gated_delta_net_state_shape(
+            1, 1, 1, 4, 4, 4, num_spec
+        ),
+        dtypes=(torch.float16, torch.float32),
         mamba_cache_mode="align",
         num_speculative_blocks=num_spec,
         num_prefill_checkpoint_blocks=1,
@@ -666,24 +694,25 @@ def test_update_block_table_regathers_checkpoint(num_spec):
     )
 
 
-def test_flashinfer_exports_prefill_rows_at_original_conv_offsets():
-    builder, common, _ = _create_checkpoint_builder_and_batch(
-        0, prefix_match_unit=64, checkpoint_alignment=64
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_flashinfer_exports_prefill_rows_at_original_conv_offsets(num_spec):
+    builder, common, kwargs = _create_checkpoint_builder_and_batch(
+        num_spec, prefix_match_unit=64, checkpoint_alignment=64
     )
     if builder.gdn_prefill_backend != "flashinfer":
         pytest.skip("requires the FlashInfer GDN backend")
-    meta = builder.build(0, common)
+    meta = builder.build(0, common, **kwargs)
 
     assert meta.checkpoint is not None
     assert meta.checkpoint.request_rows is not None
     assert meta.checkpoint.request_rows.tolist() == [1, 2]
     assert meta.checkpoint.offsets == [64, 0]
-    assert meta.flashinfer_checkpoint_plan is not None
-    assert meta.flashinfer_checkpoint_plan.export_query_start_loc.tolist() == [
-        1,
-        101,
-        200,
-    ]
+    plan = meta.flashinfer_checkpoint_plan
+    assert plan is not None
+    assert plan.source_rows.tolist() == [64 if num_spec else 65, 0, 0, 0]
+    assert plan.cu_starts.tolist() == [0, 1, 2]
+    assert plan.states.shape == (2, 1, 4, 4)
+    assert plan.state_len == 3
     assert meta.prefill_query_start_loc is not None
     assert meta.prefill_query_start_loc.tolist() == [0, 100, 199]
 

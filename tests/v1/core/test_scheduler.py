@@ -1693,7 +1693,6 @@ def _make_gdn_coalescing_scheduler(running_count: int, async_scheduling: bool = 
         output,
         ModelRunnerOutput(
             req_ids=ids,
-            req_id_to_index={req_id: i for i, req_id in enumerate(ids)},
             sampled_token_ids=[[0] for _ in ids],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -1749,6 +1748,37 @@ def test_gdn_prefill_coalescing_does_not_delay_other_batch_shapes(
         scheduler.add_request(request)
     output = scheduler.schedule()
     assert all(req_id in output.num_scheduled_tokens for req_id in waiting_ids)
+
+
+def test_gdn_prefill_coalescing_admits_waiter_with_parked_session():
+    scheduler, _ = _make_gdn_coalescing_scheduler(8)
+    (session,) = create_requests(
+        num_requests=1, num_tokens=8, stop_token_ids=[7], req_ids=["session"]
+    )
+    session.resumable = True
+    (peer,) = create_requests(num_requests=1, num_tokens=8, req_ids=["peer"])
+    scheduler.add_request(session)
+    scheduler.add_request(peer)
+
+    output = scheduler.schedule()
+    req_ids = list(output.num_scheduled_tokens)
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=req_ids,
+            sampled_token_ids=[
+                [7] if req_id == "session" else [0] for req_id in req_ids
+            ],
+        ),
+    )
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert session in scheduler.kv_holding_waiting
+
+    (waiting,) = create_requests(num_requests=1, num_tokens=8, req_ids=["wait"])
+    scheduler.add_request(waiting)
+    output = scheduler.schedule()
+    assert "wait" in output.num_scheduled_tokens
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
 
 
 def _supported_gdn_coalescing_config():

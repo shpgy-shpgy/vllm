@@ -775,7 +775,9 @@ class Scheduler(SchedulerInterface):
         if (
             len(self.running) < 8
             or len(self.waiting) != 1
-            or self.skipped_waiting
+            or self.kv_holding_waiting
+            or self.async_kv_waiting
+            or self.deferred_waiting
             or self.prefill_capacity_bound
             or any(request.is_prefill_chunk for request in self.running)
         ):

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -22,10 +26,15 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
+from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
+    is_conv_state_dim_first,
+)
 from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
+    GDNFlashInferCheckpointPlan,
     plan_flashinfer_checkpoints,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
+from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
 
 
 def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
@@ -61,6 +70,76 @@ def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):
     assert captured_cu_seqlens is cu_seqlens
     assert output.shape == q.shape
     assert final_state is None
+
+
+def _mock_indexed_prefill(monkeypatch, device, all_initialized):
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    monkeypatch.setattr(
+        gdn, "fi_chunk_gated_delta_rule", lambda **kwargs: (kwargs["q"], None)
+    )
+    q = torch.empty((1, 1, 16, 128), device=device, dtype=torch.bfloat16)
+    state = torch.full((2, 16, 128, 128), 5, device=device, dtype=torch.bfloat16)
+    metadata = SimpleNamespace(
+        prefill_has_initial_state=torch.tensor([all_initialized], device=device),
+        prefill_state_indices=torch.tensor([1], device=device),
+        prefill_all_have_initial_state=all_initialized,
+        flashinfer_checkpoint_plan=None,
+        num_prefills=1,
+        spec_sequence_masks=None,
+        prefill_query_start_loc=torch.tensor([0, 1], device=device),
+    )
+    run = partial(
+        gdn.QwenGatedDeltaNetAttention._forward_flashinfer_prefill,
+        SimpleNamespace(_use_indexed_prefill_state=True),
+        q,
+        q,
+        q,
+        q,
+        q,
+        metadata,
+        ssm_state=state,
+        conv_state=q,
+        conv_input=None,
+        output=None,
+    )
+    return gdn, q, state, metadata, run
+
+
+@pytest.mark.parametrize(
+    ("all_initialized", "capturing", "zero_calls"),
+    [(False, False, 1), (True, False, 0), (True, True, 1)],
+)
+def test_indexed_prefill_only_skips_proven_initialization(
+    monkeypatch, all_initialized, capturing, zero_calls
+):
+    gdn, q, _, _, run = _mock_indexed_prefill(monkeypatch, "cpu", all_initialized)
+    zero = Mock()
+    monkeypatch.setattr(gdn, "zero_uninitialized_states", zero)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    result, final = run()
+    assert result is q
+    assert final is None
+    assert zero.call_count == zero_calls
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_indexed_prefill_capture_retains_dynamic_initialization_mask(monkeypatch):
+    gdn, _, state, metadata, run = _mock_indexed_prefill(monkeypatch, "cuda", True)
+    # Compile the kernel before capture; its mask must be re-read on replay.
+    gdn.zero_uninitialized_states(
+        state, metadata.prefill_state_indices, metadata.prefill_has_initial_state
+    )
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    metadata.prefill_has_initial_state.fill_(False)
+    graph.replay()
+    torch.accelerator.synchronize()
+
+    assert torch.count_nonzero(state[1]) == 0
+    assert torch.all(state[0] == 5)
 
 
 @pytest.mark.skipif(
@@ -130,7 +209,9 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
     )
 
     # The exporter sees the decode row's token in front of the prefills.
-    raw_qkv = torch.randn(1 + num_tokens, conv_dim, device=device).bfloat16()
+    raw_qkv = torch.randn(1 + num_tokens, conv_dim * 2, device=device).bfloat16()[
+        :, ::2
+    ]
     cu_seqlens = torch.tensor([0] + [1 + n for n in prefill_cu], device=device)
     conv_state = torch.zeros(
         num_blocks,
@@ -154,6 +235,32 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
         cu_seqlens=cu_seqlens,
         recurrent_rows=torch.tensor(rows, device=device),
     )
+
+    conv_shape = (conv_dim, state_len + num_spec)
+    spec = MambaSpec(
+        block_size=64,
+        shapes=(
+            conv_shape if is_conv_state_dim_first() else conv_shape[::-1],
+            (num_v_heads, head_dim, head_dim),
+        ),
+        dtypes=(torch.bfloat16, ssm_dtype),
+    )
+    plan = GDNFlashInferCheckpointPlan.build(
+        offsets[1:], query_lens, 1, spec, num_spec, q.device
+    )
+    plan.states.copy_(state_checkpoints)
+    # The next cache group uses the same plan but a different block table.
+    for shift in (0, 1):
+        pages = [i + shift if i != NULL_BLOCK_ID else i for i in state_indices[1:]]
+        actual_conv = torch.zeros_like(conv_state)
+        actual_ssm = torch.zeros_like(ssm_state)
+        plan.export(
+            raw_qkv, actual_conv, actual_ssm, torch.tensor(pages, device=device)
+        )
+        torch.testing.assert_close(
+            actual_conv, conv_state.roll(shift, 0), atol=0, rtol=0
+        )
+        torch.testing.assert_close(actual_ssm, ssm_state.roll(shift, 0), atol=0, rtol=0)
 
     written = []
     for row, (offset, block) in enumerate(zip(offsets, state_indices)):

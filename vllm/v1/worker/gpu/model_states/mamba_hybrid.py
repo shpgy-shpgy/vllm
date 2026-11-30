@@ -157,6 +157,25 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        parallel = vllm_config.parallel_config
+        self._skip_non_spec_postprocess = (
+            self._align_mode
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+            and vllm_config.num_speculative_tokens == 0
+            and model_type in ("qwen3_5", "qwen3_5_text")
+            and hidden_size == 1024
+            and isinstance(quant_config, dict)
+            and quant_config.get("format") == "nvfp4-pack-quantized"
+            and parallel.tensor_parallel_size == 1
+            and parallel.pipeline_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.enable_dbo
+            and not self._use_flashinfer_replayssm
+            and self.recoverssm is None
+        )
         if self._align_mode or self._use_flashinfer_replayssm:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_group_ids: list[int] = []
@@ -507,6 +526,11 @@ class MambaHybridModelState(DefaultModelState):
         num_sampled: torch.Tensor | int,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        if getattr(self, "_skip_non_spec_postprocess", False):
+            # Without drafts, normalized acceptance is always one. At a block
+            # boundary preprocess_state has already placed the live state in
+            # the destination block, so postprocessing would only copy to self.
+            return
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]

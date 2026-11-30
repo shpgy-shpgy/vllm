@@ -297,6 +297,58 @@ def test_v2_postprocess_indexes_block_tables_by_req_slot(conv_state_dim_first):
         torch.testing.assert_close(ssms[layer], ssm_ref[layer], rtol=0, atol=0)
 
 
+@_parametrize("conv_state_dim_first", [False, True])
+@_cuda_required
+def test_v2_non_spec_postprocess_is_noop_at_block_boundaries(conv_state_dim_first):
+    device = torch.device("cuda")
+    num_reqs = 6
+    block_size = 8
+    num_blocks = num_reqs * MAX_COLS + 1
+    bt = torch.arange(1, num_blocks, dtype=torch.int32, device=device).view(
+        num_reqs, MAX_COLS
+    )
+    # The preprocess advances the live column to ceil(computed / block) - 1.
+    computed = torch.tensor([1, 7, 8, 9, 16, 17], dtype=torch.int32, device=device)
+    state_idx = (computed - 1) // block_size
+    accepted = torch.ones(num_reqs, dtype=torch.int32, device=device)
+    idx_mapping = torch.tensor([5, 1, 3, 0, 4, 2], dtype=torch.int32, device=device)
+    convs, ssms = _build_state(num_blocks, device, conv_state_dim_first)
+    original = [state.clone() for state in (*convs, *ssms)]
+    base, blk_stride, elem, inner, width, group, drc, drs = _build_meta(
+        convs, ssms, device, conv_state_dim_first
+    )
+    bt_ptrs = torch.tensor([bt.data_ptr()], dtype=torch.int64, device=device)
+    postprocess_mamba_fused_kernel[(num_reqs, NUM_LAYERS * 2, 1)](
+        accepted.clone(),
+        state_idx,
+        None,
+        computed,
+        None,
+        bt_ptrs,
+        bt.stride(0),
+        base,
+        blk_stride,
+        elem,
+        inner,
+        width,
+        group,
+        drc,
+        drs,
+        accepted,
+        idx_mapping,
+        num_reqs,
+        block_size=block_size,
+        COPY_BLOCK_SIZE=1024,
+        CONV_STATE_DIM_FIRST=conv_state_dim_first,
+        HAS_IDX_MAPPING=True,
+        PRECOMPUTED_NEW_COMPUTED=True,
+        TEMPORAL_TILES=1,
+    )
+    for actual, expected in zip((*convs, *ssms), original):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(accepted, torch.ones_like(accepted), rtol=0, atol=0)
+
+
 def test_ds_conv_copy_spec_reproduces_multi_accept_assert(monkeypatch):
     monkeypatch.setattr(
         layer_mamba_utils,
