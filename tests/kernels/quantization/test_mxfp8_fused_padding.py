@@ -2,6 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bitwise MXFP8 payload/scale checks, including CUTLASS padding bytes."""
 
+import os
+import subprocess
+import sys
+import textwrap
+
 import pytest
 import torch
 
@@ -15,6 +20,93 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.is_device_capability(120),
     reason="Native MXFP6 reference requires SM120",
 )
+
+
+def test_padding_warmup_covers_all_row_groups(tmp_path):
+    """Serving can switch row-group size after capture without compiling."""
+    code = textwrap.dedent("""\
+        import torch
+        from vllm.model_executor.layers.quantization.utils.mxfp6_sm120_utils import (
+            _warmup_fused_mxfp8_padding,
+        )
+        from vllm.model_executor.layers.quantization.utils.mxfp8_fused_padding import (
+            quantize_mxfp8_with_padding,
+            silu_mul_quantize_mxfp8_with_padding,
+        )
+        from vllm.utils import jit_monitor
+
+        device = torch.device("cuda")
+        widths = (3072, 5120, 8704)
+        cases = []
+        for k in widths:
+            # The affected service had only reached the 32-group variant.
+            quantize_mxfp8_with_padding(
+                torch.zeros((1, k), dtype=torch.bfloat16, device=device)
+            )
+            for rows in (2, 17, 128, 129, 160, 320):
+                cases.append((k, rows, torch.zeros(
+                    (rows, k), dtype=torch.bfloat16, device=device)))
+        _warmup_fused_mxfp8_padding(((k, device) for k in widths), torch.bfloat16)
+        torch.accelerator.synchronize(device)
+        jit_monitor.activate(mode="error")
+        for k, rows, x in cases:
+            values, scales = quantize_mxfp8_with_padding(x)
+            assert values.shape == (rows, k)
+            assert scales.numel() == ((rows + 127) // 128 * 128) * (k // 32)
+        for k in widths:
+            x = torch.zeros((160, k * 2), dtype=torch.bfloat16, device=device)
+            values, _ = silu_mul_quantize_mxfp8_with_padding(x)
+            assert values.shape == (160, k)
+        torch.accelerator.synchronize(device)
+    """)
+    env = {
+        **os.environ,
+        "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+        "VLLM_MXFP8_FUSED_PADDING": "1",
+    }
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+def test_padding_reuses_kernel_for_dynamic_rows(tmp_path):
+    """A new serving batch size must not compile another quantization kernel."""
+    code = textwrap.dedent("""\
+        import torch
+        import mxfp6
+        from vllm.model_executor.layers.quantization.utils.mxfp8_fused_padding import (
+            quantize_mxfp8_with_padding,
+            silu_mul_quantize_mxfp8_with_padding,
+        )
+        from vllm.utils import jit_monitor
+
+        torch.manual_seed(9023)
+        cases = []
+        for fused, k in ((False, 5120), (False, 96), (True, 8704)):
+            for rows in (1, 2, 3, 7, 17, 64, 127, 128, 129, 160, 257, 320):
+                width = k * (2 if fused else 1)
+                x = torch.randint(-4, 5, (rows, width), device="cuda").bfloat16()
+                if fused:
+                    gate, up = x[:, :k].float(), x[:, k:].float()
+                    reference_input = (gate / (1 + torch.exp(-gate)) * up).bfloat16()
+                else:
+                    reference_input = x
+                reference = mxfp6.quantize_mxfp8(reference_input.contiguous())
+                cases.append((fused, k, rows, x, reference.values, reference.scales))
+            for warm_rows in (1, 129):
+                x = next(x for f, width, n, x, _, _ in cases
+                         if f == fused and width == k and n == warm_rows)
+                (silu_mul_quantize_mxfp8_with_padding if fused
+                 else quantize_mxfp8_with_padding)(x)
+        torch.accelerator.synchronize()
+        jit_monitor.activate(mode="error")
+        for fused, k, rows, x, values, scales in cases:
+            actual = (silu_mul_quantize_mxfp8_with_padding if fused
+                      else quantize_mxfp8_with_padding)(x)
+            assert torch.equal(actual[0].view(torch.uint8), values), (fused, k, rows)
+            assert torch.equal(actual[1], scales), (fused, k, rows)
+        torch.accelerator.synchronize()
+    """)
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path / "triton")}
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 @pytest.mark.parametrize(

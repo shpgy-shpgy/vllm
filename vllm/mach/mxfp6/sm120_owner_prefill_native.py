@@ -3,9 +3,11 @@
 # Adapted from vllm-mach 8c5021a (Apache-2.0).
 """Load the optional owner collective wheel without a build at service startup."""
 
-from importlib import metadata, util
+from importlib import util
 
 import torch
+
+from .native_stack import verify_native_stack
 
 ABI = "owner-prefill-v1"
 _loaded = False
@@ -15,17 +17,7 @@ def load():
     global _loaded
     if _loaded:
         return
-    for package, expected in (
-        ("flashinfer-python", "0.6.18"),
-        ("mxfp6-sm120", "0.2.1"),
-        ("vllm-mach-owner-prefill", "0.1.0a1"),
-    ):
-        try:
-            version = metadata.version(package).split("+", 1)[0]
-        except metadata.PackageNotFoundError as exc:
-            raise RuntimeError(f"Owner prefill requires {package}=={expected}") from exc
-        if version != expected:
-            raise RuntimeError(f"Owner prefill requires {package}=={expected}")
+    verify_native_stack("Owner prefill", "vllm-mach-owner-prefill", needs_mxfp6=True)
     for name in (
         "mach_owner_prefill_ext",
         "mach_owner_local_ext",

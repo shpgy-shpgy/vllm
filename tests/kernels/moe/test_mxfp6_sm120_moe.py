@@ -11,8 +11,20 @@ from vllm.model_executor.layers.fused_moe.experts.mxfp6_sm120_moe import (
     _qwen35_moe_schedule,
     make_mxfp6_sm120_moe_kernel,
 )
+from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEActivationFormat,
+)
+from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+from vllm.model_executor.layers.quantization.quark.quark_moe import (
+    QuarkOCP_MX_MoEMethod,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp6_sm120_utils import (
     is_mxfp6_sm120_moe_available,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp6E3M2Static,
+    kMxfp8Dynamic,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -38,6 +50,92 @@ pytestmark = pytest.mark.skipif(
 )
 def test_qwen35_moe_schedule(num_tokens: int, expected: str) -> None:
     assert _qwen35_moe_schedule(num_tokens) == expected
+
+
+def test_mxfp6_experts_support_standard_parallel_format() -> None:
+    moe = make_dummy_moe_config(
+        num_experts=8, experts_per_token=2, hidden_dim=256, intermediate_size=128
+    )
+    supported, reason = Mxfp6Sm120Experts.is_supported_config(
+        Mxfp6Sm120Experts,
+        moe,
+        kMxfp6E3M2Static,
+        kMxfp8Dynamic,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert supported, reason
+
+
+def _quark_mxfp6_moe_config(activation_scale_format: str = "e8m0") -> QuarkConfig:
+    return QuarkConfig(
+        {
+            "global_quant_config": {
+                "weight": {
+                    "dtype": "fp6_e3m2",
+                    "qscheme": "per_group",
+                    "group_size": 32,
+                    "scale_format": "e8m0",
+                    "symmetric": True,
+                    "is_dynamic": False,
+                },
+                "input_tensors": {
+                    "dtype": "fp8_e4m3",
+                    "qscheme": "per_group",
+                    "group_size": 32,
+                    "scale_format": activation_scale_format,
+                    "symmetric": True,
+                    "is_dynamic": True,
+                },
+            },
+            "layer_type_quant_config": {},
+            "layer_quant_config": {},
+            "exclude": [],
+        }
+    )
+
+
+def test_quark_mxfp6_moe_dispatches_dynamic_mxfp8(
+    default_vllm_config, dist_init
+) -> None:
+    del default_vllm_config, dist_init
+    runner = FusedMoEFactory(
+        num_experts=8,
+        top_k=2,
+        hidden_size=256,
+        intermediate_size=128,
+        params_dtype=torch.bfloat16,
+        quant_config=_quark_mxfp6_moe_config(),
+        prefix="model.layers.0.mlp.experts",
+    )
+    experts = runner.routed_experts
+    method = experts.quant_method
+    assert isinstance(method, QuarkOCP_MX_MoEMethod)
+    assert method.weight_quant_key == kMxfp6E3M2Static
+    assert method.activation_quant_key == kMxfp8Dynamic
+    assert method.use_mxfp6_sm120_moe
+    assert tuple(experts.w13_weight.shape) == (8, 256, 192)
+    assert tuple(experts.w2_weight.shape) == (8, 256, 96)
+
+
+@pytest.mark.parametrize(
+    ("scale_format", "router_on_input"),
+    [("e8m0", True), ("fp32", False)],
+)
+def test_quark_mxfp6_moe_rejects_unsupported_native_contract(
+    default_vllm_config, dist_init, scale_format: str, router_on_input: bool
+) -> None:
+    del default_vllm_config, dist_init
+    with pytest.raises(NotImplementedError, match="requires a supported SM120 W6A8"):
+        FusedMoEFactory(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=128,
+            params_dtype=torch.bfloat16,
+            quant_config=_quark_mxfp6_moe_config(scale_format),
+            prefix="model.layers.0.mlp.experts",
+            apply_router_weight_on_input=router_on_input,
+        )
 
 
 def _quantize_weight(

@@ -228,6 +228,45 @@ TEST_KERNELS = ROCM_KERNELS if current_platform.is_rocm() else CUDA_KERNELS
 
 @pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="SM120 MXFP8 fusion",
+)
+@pytest.mark.parametrize("custom_ops", [["none"], ["none", "+silu_and_mul"]])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_sm120_silu_mul_mxfp8_matches_compiled_quantizer(custom_ops, dtype):
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE, custom_ops=custom_ops
+        )
+    )
+    with set_current_vllm_config(config):
+        activation = SiluAndMul(compile_native=False)
+
+        def model(x):
+            return mxfp8_e4m3_quantize(activation(x), True)
+
+        backend = TestBackend(ActivationQuantFusionPass(config))
+        # Fill a complete swizzled scale tile before comparing its bytes.
+        x = torch.randn(
+            128,
+            256,
+            device="cuda",
+            dtype=dtype,
+            generator=torch.Generator(device="cuda").manual_seed(0),
+        )
+        expected_q, expected_scales = model(x)
+        q, scales = torch.compile(model, backend=backend, fullgraph=True)(x)
+        backend.check_before_ops([torch.ops.vllm.mxfp8_quantize.default])
+        backend.check_after_ops([torch.ops.vllm.silu_and_mul_mxfp8_quant.default])
+        assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(scales, expected_scales)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
     reason="Packed W6A8 quantization requires SM120",
 )
 @pytest.mark.parametrize("num_tokens", [1, 80, 320, 2048])

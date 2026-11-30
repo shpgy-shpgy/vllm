@@ -9,9 +9,9 @@ env -u CPATH CUDA_VISIBLE_DEVICES=4 MAX_JOBS=2 \
   bdist_wheel --dist-dir /tmp/mach-gdn-wheel
 ```
 
-Requires Python 3.12, PyTorch 2.13.0+cu130, CUDA toolkit 13.0,
-FlashInfer 0.6.18 and apache-tvm-ffi 0.1.11. Do not put other CUDA runtime
-headers ahead of toolkit headers using CPATH.
+Requires Python 3.12, CUDA toolkit 13.0, apache-tvm-ffi 0.1.11, and one of
+the PyTorch/FlashInfer pairs 2.13.0+cu130/0.6.18 or 2.14.0+cu130/0.7.3.
+Do not put other CUDA runtime headers ahead of toolkit headers using CPATH.
 
 The wheel includes five geometry-specific SM120 modules: Dense27B and
 MoE35B with FP16 or FP32 recurrent state, plus Dense27B with BF16 recurrent

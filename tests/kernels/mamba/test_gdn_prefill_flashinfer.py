@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (  # noqa: E402
     MambaPrefillCheckpointMetadata,
 )
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    _warmup_flashinfer_gdn_prefill,
     fi_chunk_gated_delta_rule,
 )  # noqa: E402
 from vllm.model_executor.layers.mamba.mamba_utils import (  # noqa: E402
@@ -35,6 +36,92 @@ from vllm.v1.attention.backends.gdn_attn import (  # noqa: E402
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID  # noqa: E402
 from vllm.v1.kv_cache_interface import MambaSpec  # noqa: E402
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="SM120 CUDA is required",
+)
+def test_flashinfer_gdn_warmup_covers_serving_compile_keys():
+    from flashinfer.gdn_kernels.delta_rule_dsl.custom_compile_cache import (
+        _in_mem_compile_cache,
+    )
+
+    device = torch.device("cuda")
+    heads, dim, chunk = 16, 128, 64
+    q = torch.randn((1, chunk, heads, dim), dtype=torch.bfloat16, device=device) * 0.05
+    k = torch.randn_like(q) * 0.05
+    v = torch.randn_like(q) * 0.05
+    g = torch.full((1, chunk, heads), -0.05, dtype=torch.float32, device=device)
+    beta = torch.full_like(g, 0.5)
+    state = torch.zeros((1, heads, dim, dim), dtype=torch.bfloat16, device=device)
+    _warmup_flashinfer_gdn_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        state,
+        checkpoint_buffer_spec=((1, heads, dim, dim), torch.float32),
+        use_indexed_prefill_state=True,
+    )
+    torch.accelerator.synchronize(device)
+    warmed_keys = set(_in_mem_compile_cache)
+    assert warmed_keys
+
+    for num_seqs, route in ((1, "auto"), (1, False), (16, "auto")):
+        total = num_seqs * 128
+        q = (
+            torch.randn((1, total, heads, dim), dtype=torch.bfloat16, device=device)
+            * 0.05
+        )
+        k = torch.randn_like(q) * 0.05
+        v = torch.randn_like(q) * 0.05
+        g = torch.full((1, total, heads), 0.95, dtype=torch.float32, device=device)
+        beta = torch.full_like(g, 0.5)
+        cu = torch.arange(0, total + 1, 128, dtype=torch.int64, device=device)
+        checkpoint_cu = torch.arange(
+            0, (num_seqs + 1) * 2, 2, dtype=torch.int64, device=device
+        )
+        for indexed in (False, True):
+            for checkpoint in (False, True):
+                state = torch.zeros(
+                    (num_seqs + int(indexed), heads, dim, dim),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                indices = (
+                    torch.arange(1, num_seqs + 1, dtype=torch.int32, device=device)
+                    if indexed
+                    else None
+                )
+                checkpoints = (
+                    torch.empty(
+                        (num_seqs * 2, heads, dim, dim),
+                        dtype=torch.float32,
+                        device=device,
+                    )
+                    if checkpoint
+                    else None
+                )
+                output, _ = fi_chunk_gated_delta_rule(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=state,
+                    output_final_state=True,
+                    cu_seqlens=cu,
+                    use_qk_l2norm_in_kernel=False,
+                    use_cp=route,
+                    state_indices=indices,
+                    state_checkpoints=checkpoints,
+                    checkpoint_cu_starts=checkpoint_cu if checkpoint else None,
+                    checkpoint_every_n_tokens=64 if checkpoint else 0,
+                )
+                assert torch.isfinite(output).all()
+                assert set(_in_mem_compile_cache) == warmed_keys
 
 
 def test_flashinfer_gdn_prefill_passes_cu_seqlens_through(monkeypatch):

@@ -18,6 +18,7 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
@@ -143,6 +144,56 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 
 logger = init_logger(__name__)
+
+
+def _supports_native_mxfp6_moe(
+    quant_config: "QuarkConfig", module: RoutedExperts, layer_name: str | None
+) -> bool:
+    """Check the checkpoint and layer contract for SM120 W6A8 experts."""
+    if layer_name is None:
+        return False
+    config = quant_config._find_matched_config(layer_name, type(module))
+    if not isinstance(config, dict):
+        return False
+    weight = quant_config._unwrap_single_quant_config(config.get("weight"))
+    activation = quant_config._unwrap_single_quant_config(config.get("input_tensors"))
+    if not isinstance(weight, dict) or not isinstance(activation, dict):
+        return False
+    if not (
+        weight.get("dtype") == "fp6_e3m2"
+        and weight.get("qscheme") == "per_group"
+        and weight.get("group_size") == 32
+        and weight.get("scale_format") == "e8m0"
+        and weight.get("symmetric") is True
+        and weight.get("is_dynamic") is False
+        and activation.get("dtype") == "fp8_e4m3"
+        and activation.get("qscheme") == "per_group"
+        and activation.get("group_size") == 32
+        and activation.get("scale_format") == "e8m0"
+        and activation.get("symmetric") is True
+        and activation.get("is_dynamic") is True
+    ):
+        return False
+
+    moe = module.moe_config
+    return (
+        not module.apply_router_weight_on_input
+        and not module.is_fused_checkpoint_transposed
+        and moe.in_dtype in (torch.float16, torch.bfloat16)
+        and moe.activation == MoEActivation.SILU
+        and not moe.has_bias
+        and all(
+            getattr(moe, name) is None
+            for name in ("swiglu_limit", "swiglu_alpha", "swiglu_beta")
+        )
+        and moe.hidden_dim > 0
+        and moe.hidden_dim % 128 == 0
+        and moe.intermediate_size_per_partition > 0
+        and moe.intermediate_size_per_partition % 128 == 0
+        and 1 <= moe.num_local_experts <= 257
+        and moe.activation_format == mk.FusedMoEActivationFormat.Standard
+    )
+
 
 __all__ = [
     "QuarkMoEMethod",
@@ -287,8 +338,16 @@ class QuarkMoEMethod(FusedMoEMethodBase):
         elif method_cls is QuarkOCP_MX_MoEMethod:
             # All OCP MX schemes (W4A16, W4A8, etc.) handled by QuarkOCP_MX_MoEMethod
             # Backend selection happens inside via oracle
+            native_sm120_allowed = (
+                weight_quant_key == kMxfp6E3M2Static
+                and activation_quant_key == kMxfp8Dynamic
+                and _supports_native_mxfp6_moe(quant_config, module, layer_name)
+            )
             return QuarkOCP_MX_MoEMethod(
-                module.moe_config, weight_quant_key, activation_quant_key
+                module.moe_config,
+                weight_quant_key,
+                activation_quant_key,
+                native_sm120_allowed=native_sm120_allowed,
             )
         elif method_cls is QuarkW8A8Mxfp8MoEMethod:
             return QuarkW8A8Mxfp8MoEMethod(
@@ -1575,6 +1634,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         kMxfp4Dynamic,
         kMxfp6E3M2Dynamic,
         kMxfp6E2M3Dynamic,
+        kMxfp8Dynamic,
         kFp8DynamicTensorSym,
         kFp8StaticTensorSym,
         None,
@@ -1590,14 +1650,26 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         moe: FusedMoEConfig,
         weight_quant_key: QuantKey,
         activation_quant_key: QuantKey | None,
+        native_sm120_allowed: bool = False,
     ):
         super().__init__(moe, weight_quant_key, activation_quant_key)
+        if activation_quant_key == kMxfp8Dynamic and not native_sm120_allowed:
+            raise NotImplementedError(
+                "MXFP6 MoE with dynamic MXFP8 activations requires a supported "
+                "SM120 W6A8 checkpoint and expert configuration"
+            )
         self.weight_dtype = next(
             dtype
             for dtype, quant_key in _WEIGHT_QUANT_KEY_MAP.items()
             if quant_key == weight_quant_key
         )
-        if activation_quant_key in {kFp8DynamicTensorSym, kFp8StaticTensorSym}:
+        if activation_quant_key in {
+            kFp8DynamicTensorSym,
+            kFp8StaticTensorSym,
+            kMxfp8Dynamic,
+        }:
+            # The existing OCP scheme selects the native W6A8 backend. The
+            # original MXFP8 key is retained and is never sent to emulation.
             self.input_dtype: str | None = "fp8"
         elif activation_quant_key is None:
             self.input_dtype = None
@@ -1636,6 +1708,11 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
             and not self.static_input_scales
             and is_mxfp6_sm120_moe_available()
         )
+        if activation_quant_key == kMxfp8Dynamic and not self.use_mxfp6_sm120_moe:
+            raise RuntimeError(
+                "MXFP6 MoE with dynamic MXFP8 activations requires the "
+                "mxfp6-sm120 native MoE backend"
+            )
         if self.use_mxfp6_sm120_moe:
             from vllm.model_executor.layers.fused_moe.experts.mxfp6_sm120_moe import (
                 Mxfp6Sm120Experts,
@@ -1643,7 +1720,7 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
             self.experts_cls = Mxfp6Sm120Experts
             self.model_type = getattr(
-                get_current_vllm_config().model_config.hf_config,
+                getattr(get_current_vllm_config().model_config, "hf_config", None),
                 "model_type",
                 None,
             )

@@ -7,7 +7,6 @@ No Mach Python plugin or model adapter is imported. Decode retains the ordinary
 FlashInfer path; graph capture requires a separate opt-in and eager warmup.
 """
 
-import importlib.metadata
 import importlib.util
 from functools import lru_cache
 from typing import Any
@@ -23,6 +22,8 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.platforms import current_platform
+
+from .native_stack import verify_native_stack
 
 logger = init_logger(__name__)
 # Exact shapes implemented by the validated long-prefill extension.
@@ -93,21 +94,9 @@ def _validate_workspace(workspace: Any, rank: int, rows: int) -> None:
 
 @lru_cache(maxsize=2)
 def _load_codec(kind: str) -> Any:
-    for package, expected in (
-        ("flashinfer-python", "0.6.18"),
-        ("vllm-mach-lossless-prefill", "0.1.0a4"),
-    ):
-        try:
-            version = importlib.metadata.version(package).split("+", 1)[0]
-        except importlib.metadata.PackageNotFoundError as exc:
-            raise RuntimeError(
-                f"SM120 lossless prefill requires {package}=={expected}"
-            ) from exc
-        if version != expected:
-            raise RuntimeError(
-                f"SM120 lossless prefill validated with {package}=={expected}, "
-                f"got {version}"
-            )
+    verify_native_stack(
+        "SM120 lossless prefill", "vllm-mach-lossless-prefill", needs_mxfp6=False
+    )
     name = f"mach_lossless_prefill_{kind}_ext"
     spec = importlib.util.find_spec(name)
     if spec is None or spec.origin is None:

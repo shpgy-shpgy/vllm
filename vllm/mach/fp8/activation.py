@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in fused BF16 SiLU/block-FP8 quantization for vLLM 0.29.0.
 
 Registration is CPU-safe. Workers preload the native wheel after device setup;
@@ -12,6 +13,7 @@ import importlib.util
 import os
 import threading
 from collections import Counter
+from importlib import metadata as package_metadata
 from pathlib import Path
 from typing import Any
 
@@ -125,8 +127,21 @@ def verify_runtime() -> dict[str, Any]:
     import torch
 
     with _LOCK:
-        if torch.__version__ != "2.13.0+cu130":
-            raise RuntimeError("FP8 activation wheel requires Torch 2.13.0+cu130")
+        try:
+            wheel_version = package_metadata.version("vllm-mach-fp8-activation")
+        except package_metadata.PackageNotFoundError as exc:
+            raise RuntimeError(
+                "Install the prebuilt vllm-mach-fp8-activation wheel"
+            ) from exc
+        expected_torch = {
+            "0.1.0a1": "2.13.0+cu130",
+            "0.2.0": "2.14.0+cu130",
+        }.get(wheel_version.split("+", 1)[0])
+        if expected_torch is None or torch.__version__ != expected_torch:
+            raise RuntimeError(
+                f"FP8 activation wheel {wheel_version} is incompatible with "
+                f"Torch {torch.__version__}"
+            )
         if torch.version.cuda != "13.0":
             raise RuntimeError("FP8 activation wheel requires Torch CUDA 13.0")
         if not _NATIVE_LOADED:

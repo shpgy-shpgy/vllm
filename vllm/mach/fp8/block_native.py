@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load the optional standalone n64 wheel; never compile in a worker."""
 
 import hashlib
@@ -18,8 +19,10 @@ def verify_runtime():
     if _LOADED:
         return dict(_IDENTITY)
     torch = import_module("torch")
-    if torch.__version__ != "2.13.0+cu130":
-        raise RuntimeError("block-FP8 native wheel requires torch==2.13.0+cu130")
+    if torch.__version__ not in ("2.13.0+cu130", "2.14.0+cu130"):
+        raise RuntimeError(
+            "block-FP8 native wheel requires a supported Torch CUDA 13.0 build"
+        )
     override = os.environ.get("VLLM_MACH_BLOCK_FP8_LIBRARY")
     if override:
         library = Path(override).expanduser().resolve()
@@ -32,6 +35,12 @@ def verify_runtime():
             raise ImportError("install the prebuilt vllm-mach-block-fp8 wheel") from exc
     if not library.is_file():
         raise ImportError(f"block-FP8 native library does not exist: {library}")
+    metadata_path = library.parent / "build_metadata.json"
+    metadata = (
+        json.loads(metadata_path.read_text()) if metadata_path.is_file() else None
+    )
+    if metadata is not None and metadata.get("torch") != torch.__version__:
+        raise RuntimeError("block-FP8 binary build metadata has a different Torch ABI")
     torch.ops.load_library(str(library))
     try:
         schema = str(torch.ops.vllm_mach_block_fp8.mm.default._schema)
@@ -39,12 +48,6 @@ def verify_runtime():
         raise RuntimeError("block-FP8 native mm operator is absent") from exc
     if schema != _SCHEMA:
         raise RuntimeError(f"block-FP8 native mm schema mismatch: {schema}")
-    metadata_path = library.parent / "build_metadata.json"
-    metadata = (
-        json.loads(metadata_path.read_text()) if metadata_path.is_file() else None
-    )
-    if metadata is not None and metadata.get("torch") != torch.__version__:
-        raise RuntimeError("block-FP8 binary build metadata has a different Torch ABI")
     _IDENTITY = {
         "path": str(library),
         "sha256": hashlib.sha256(library.read_bytes()).hexdigest(),

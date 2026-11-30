@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU contracts for dispatch, layer ownership, and graph allocation boundaries."""
 
 import importlib.util
@@ -338,11 +339,12 @@ def test_fake_preserves_symbolic_m_without_reading_it(backend):
     assert result.shape == (m, 2560)
 
 
+@pytest.mark.parametrize("torch_version", ["2.13.0+cu130", "2.14.0+cu130"])
 def test_missing_binary_and_wrong_schema_fail_before_native_is_usable(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, torch_version
 ):
     torch = types.ModuleType("torch")
-    torch.__version__ = "2.13.0+cu130"
+    torch.__version__ = torch_version
     torch.ops = types.SimpleNamespace(load_library=lambda path: None)
     monkeypatch.setitem(sys.modules, "torch", torch)
     native = load(monkeypatch, "block_native.py")
@@ -361,3 +363,19 @@ def test_missing_binary_and_wrong_schema_fail_before_native_is_usable(
     assert native._LOADED is False
     with pytest.raises(RuntimeError, match="before model compilation"):
         native.gemm(*inputs(32)[:3], inputs(32)[4])
+
+
+def test_wrong_native_torch_abi_is_rejected_before_loading(monkeypatch, tmp_path):
+    torch = types.ModuleType("torch")
+    torch.__version__ = "2.14.0+cu130"
+    loaded = []
+    torch.ops = types.SimpleNamespace(load_library=loaded.append)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    native = load(monkeypatch, "block_native.py")
+    library = tmp_path / "native.so"
+    library.write_bytes(b"test-binary")
+    (tmp_path / "build_metadata.json").write_text('{"torch":"2.13.0+cu130"}')
+    monkeypatch.setenv("VLLM_MACH_BLOCK_FP8_LIBRARY", str(library))
+    with pytest.raises(RuntimeError, match="different Torch ABI"):
+        native.verify_runtime()
+    assert loaded == []

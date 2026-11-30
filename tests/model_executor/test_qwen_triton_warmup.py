@@ -15,6 +15,7 @@ from vllm.model_executor.warmup.qwen_triton_warmup import (
     _warm_fused_gdn_decode_post_conv_mtp_kernel,
     _warm_fused_post_conv_kernel,
     _warm_gated_rms_norm_kernel,
+    _warm_gdn_checkpoint_export,
     _warm_state_gather_scatter_kernels,
 )
 from vllm.platforms import current_platform
@@ -61,6 +62,65 @@ def test_qwen_gdn_prefill_warmup_kernels_compile_on_gpu() -> None:
     _warm_state_gather_scatter_kernels(device, config)
     assert _FLA_POST_CONV_WARMUP_LENGTHS == (1, 2, 16)
     torch.accelerator.synchronize(device)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
+def test_qwen_checkpoint_warmup_covers_serving_layouts(monkeypatch) -> None:
+    from triton import knobs
+
+    from vllm.v1.attention.backends.gdn_attn import GDNFlashInferCheckpointPlan
+
+    config = _cuda_gdn_config()
+    device = torch.device("cuda")
+    _warm_gdn_checkpoint_export(device, config)
+    torch.accelerator.synchronize(device)
+    cases = []
+    for stride in (config.conv_dim, config.conv_dim + config.hv * config.v):
+        for num_rows in (1, 2):
+            raw = torch.empty_strided(
+                (4, config.conv_dim),
+                (stride, 1),
+                device=device,
+                dtype=config.conv_dtype,
+            )
+            raw.copy_(torch.randn_like(raw))
+            conv = torch.zeros_like(config.conv_state)
+            state = torch.zeros(
+                (8, config.hv, config.v, config.k),
+                dtype=config.state_dtype,
+                device=device,
+            )
+            checkpoints = torch.randn(
+                (1, config.hv, config.v, config.k), dtype=torch.float32, device=device
+            )
+            packed = torch.zeros(3 * num_rows + 1, dtype=torch.int64, device=device)
+            rows = packed[num_rows + 1 :]
+            rows[0] = 3
+            indices = torch.zeros(num_rows, dtype=torch.int32, device=device)
+            indices[0] = 1
+            row_size = config.hv * config.v * config.k
+            plan = GDNFlashInferCheckpointPlan(
+                every_n_tokens=64,
+                cu_starts=packed[: num_rows + 1],
+                source_rows=rows,
+                states=checkpoints,
+                grid=(num_rows, (max(config.conv_dim * 3, row_size) + 511) // 512),
+                state_len=3,
+                width=config.conv_dim,
+                row_size=row_size,
+            )
+            cases.append((plan, raw, conv, state, checkpoints, indices))
+    torch.accelerator.synchronize(device)
+
+    def unexpected_compile(**kwargs):
+        pytest.fail(f"checkpoint exporter compiled after warmup: {kwargs}")
+
+    monkeypatch.setattr(knobs.runtime, "jit_post_compile_hook", unexpected_compile)
+    for plan, raw, conv, state, checkpoints, indices in cases:
+        plan.export(raw, conv, state, indices)
+        torch.accelerator.synchronize(device)
+        torch.testing.assert_close(conv[1], raw[:3].T, atol=0, rtol=0)
+        torch.testing.assert_close(state[1], checkpoints[0], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only Triton kernel")

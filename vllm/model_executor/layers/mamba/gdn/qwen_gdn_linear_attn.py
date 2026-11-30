@@ -569,6 +569,61 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
+def _warmup_flashinfer_gdn_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    checkpoint_buffer_spec: tuple[tuple[int, ...], torch.dtype] | None,
+    use_indexed_prefill_state: bool,
+) -> None:
+    """Warm the FlashInfer GDN variants selected by serving metadata."""
+    # g arrives in log space; FlashInfer takes exp(g).
+    g = torch.exp(g.to(torch.float32))
+    checkpoint_buffers: list[torch.Tensor | None] = [None]
+    if checkpoint_buffer_spec is not None:
+        # Include the maximum batch-owned checkpoint scratch in the profile.
+        shape, dtype = checkpoint_buffer_spec
+        checkpoint_buffers.append(torch.empty(shape, dtype=dtype, device=q.device)[:1])
+    # The GDN attention metadata builder converts prefill offsets to int64.
+    # CuTe-DSL includes this dtype in its compilation key.
+    cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int64)
+    checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
+    state_indices_options: list[torch.Tensor | None] = [None]
+    if (
+        use_indexed_prefill_state
+        and q.dtype == torch.bfloat16
+        and tuple(q.shape[-2:]) == (16, 128)
+        and state.dtype == torch.bfloat16
+        and tuple(state.shape[1:]) == (16, 128, 128)
+        and tuple(state.stride()[1:]) == (16384, 128, 1)
+    ):
+        state_indices_options.append(torch.zeros(1, dtype=torch.int32, device=q.device))
+    for use_cp, state_checkpoints, state_indices in itertools.product(
+        ("auto", False), checkpoint_buffers, state_indices_options
+    ):
+        has_checkpoint = state_checkpoints is not None
+        fi_chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=state,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            use_cp=use_cp,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
+            checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
+            state_indices=state_indices,
+        )
+
+
 @CustomOp.register("chunk_gated_delta_rule")
 class ChunkGatedDeltaRule(CustomOp):
     def __init__(self) -> None:
@@ -1880,37 +1935,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         output. A single sequence under ``use_cp="auto"`` takes the CP route
         wherever the heuristic can pick it; ``use_cp=False`` forces the other.
         """
-        # g arrives in log space (from _warmup_prefill_kernels); FlashInfer
-        # takes exp(g).
-        g = torch.exp(g.to(torch.float32))
-        checkpoint_buffers: list[torch.Tensor | None] = [None]
-        if self._exports_checkpoints:
-            # Include the maximum batch-owned checkpoint scratch in the profile.
-            shape, dtype = self._checkpoint_buffer_spec
-            checkpoint_buffers.append(
-                torch.empty(shape, dtype=dtype, device=q.device)[:1]
-            )
-        cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
-        checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
-        for use_cp, state_checkpoints in itertools.product(
-            ("auto", False), checkpoint_buffers
-        ):
-            has_checkpoint = state_checkpoints is not None
-            fi_chunk_gated_delta_rule(
-                q=q,
-                k=k,
-                v=v,
-                g=g,
-                beta=beta,
-                initial_state=state,
-                output_final_state=True,
-                cu_seqlens=cu_seqlens,
-                use_qk_l2norm_in_kernel=False,
-                use_cp=use_cp,
-                state_checkpoints=state_checkpoints,
-                checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
-                checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
-            )
+        _warmup_flashinfer_gdn_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            state,
+            checkpoint_buffer_spec=(
+                self._checkpoint_buffer_spec if self._exports_checkpoints else None
+            ),
+            use_indexed_prefill_state=self._use_indexed_prefill_state,
+        )
 
     def _forward_core_rocm(
         self,

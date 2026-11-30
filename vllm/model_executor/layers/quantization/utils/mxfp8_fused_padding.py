@@ -7,15 +7,17 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+# Batch size and padded row count vary during serving; compiling them as
+# constants creates a new kernel whenever an unseen batch size is encountered.
+@triton.jit(do_not_specialize=["M", "PM"])
 def _quantize_padded(
     X,
     Y,
     S,
-    M: tl.constexpr,
+    M,
     K: tl.constexpr,
     PK: tl.constexpr,
-    PM: tl.constexpr,
+    PM,
     BG: tl.constexpr,
     SILU_MUL: tl.constexpr = False,
 ):

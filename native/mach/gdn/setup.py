@@ -26,10 +26,16 @@ class BuildGDN(build_py):
         from flashinfer.jit import env as jit_env
         from torch.utils.cpp_extension import CUDA_HOME
 
-        if torch.__version__ != "2.13.0+cu130":
-            raise RuntimeError("Build with the validated PyTorch 2.13.0+cu130")
-        if metadata.version("flashinfer-python") != "0.6.18":
-            raise RuntimeError("Build with FlashInfer 0.6.18")
+        supported_stacks = {
+            "2.13.0+cu130": "0.6.18",
+            "2.14.0+cu130": "0.7.3",
+        }
+        flashinfer_version = metadata.version("flashinfer-python")
+        if supported_stacks.get(torch.__version__) != flashinfer_version:
+            raise RuntimeError(
+                "Unsupported PyTorch/FlashInfer build pair: "
+                f"{torch.__version__}/{flashinfer_version}"
+            )
         nvcc = (
             subprocess.check_output(
                 [str(Path(CUDA_HOME) / "bin/nvcc"), "--version"], text=True
@@ -102,12 +108,15 @@ class BuildGDN(build_py):
 
 setup(
     name="vllm-mach-gdn",
-    version="0.1.0a3",
+    version="0.2.0",
     description="Precompiled SM120 TP2 persistent GDN, Dense27B and MoE35B",
     packages=["vllm_mach_gdn"],
     package_data={"vllm_mach_gdn": ["manifest.json", "lib/*.so"]},
     python_requires=">=3.12,<3.13",
-    install_requires=["apache-tvm-ffi==0.1.11", "flashinfer-python==0.6.18"],
+    install_requires=[
+        "apache-tvm-ffi==0.1.11",
+        f"flashinfer-python=={metadata.version('flashinfer-python')}",
+    ],
     license="Apache-2.0",
     license_files=["LICENSE"],
     distclass=BinaryDistribution,

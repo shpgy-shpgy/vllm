@@ -51,6 +51,7 @@ class _QwenGDNWarmupConfig:
     fused_spec_decode: bool = False
     # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
     post_conv_g_exp: bool = False
+    exports_checkpoints: bool = False
 
     @property
     def conv_dim(self) -> int:
@@ -144,6 +145,7 @@ def _qwen_gdn_warmup_config(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
+            exports_checkpoints=bool(getattr(layer, "_exports_checkpoints", False)),
         )
 
     if found_layer:
@@ -384,6 +386,61 @@ def _warm_state_gather_scatter_kernels(
         scatter_states(state, gathered, idx)
 
 
+def _warm_gdn_checkpoint_export(
+    device: torch.device, config: _QwenGDNWarmupConfig
+) -> None:
+    """Warm checkpoint stores using the cache strides and input layouts in serving."""
+    from vllm.v1.attention.backends.gdn_attn import GDNFlashInferCheckpointPlan
+    from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+    state_len = config.conv_kernel_size - 1
+    row_size = config.hv * config.v * config.k
+    conv_state = torch.empty_strided(
+        (2, *config.conv_state.shape[1:]),
+        config.conv_state.stride(),
+        dtype=config.conv_dtype,
+        device=device,
+    )
+    recurrent_state = torch.empty_strided(
+        (2, config.hv, config.v, config.k),
+        (config.state_stride_token, config.v * config.k, config.k, 1),
+        dtype=config.state_dtype,
+        device=device,
+    )
+    checkpoints = torch.empty(
+        (1, config.hv, config.v, config.k), dtype=torch.float32, device=device
+    )
+    # Both contiguous QKV and a QKV view into packed QKVZ occur in serving.
+    for row_stride in {config.conv_dim, config.conv_dim + config.hv * config.v}:
+        raw_qkv = torch.empty_strided(
+            (state_len + 1, config.conv_dim),
+            (row_stride, 1),
+            dtype=config.conv_dtype,
+            device=device,
+        )
+        # cu_starts precedes source_rows in one packed int64 buffer; the row
+        # count changes the alignment of the source_rows view.
+        for num_rows in (1, 2):
+            packed = torch.zeros(3 * num_rows + 1, dtype=torch.int64, device=device)
+            state_indices = torch.full(
+                (num_rows,), NULL_BLOCK_ID, dtype=torch.int32, device=device
+            )
+            plan = GDNFlashInferCheckpointPlan(
+                every_n_tokens=64,
+                cu_starts=packed[: num_rows + 1],
+                source_rows=packed[num_rows + 1 :],
+                states=checkpoints,
+                grid=(
+                    num_rows,
+                    (max(config.conv_dim * state_len, row_size) + 511) // 512,
+                ),
+                state_len=state_len,
+                width=config.conv_dim,
+                row_size=row_size,
+            )
+            plan.export(raw_qkv, conv_state, recurrent_state, state_indices)
+
+
 def _synchronize_device(device: torch.device) -> None:
     if device.type == "cuda":
         torch.accelerator.synchronize(device)
@@ -418,6 +475,8 @@ def qwen_triton_warmup(
     if not runner.is_pooling_model:
         _warm_fused_sigmoid_gating_delta_rule_update_kernel(device, gdn_config)
     _warm_state_gather_scatter_kernels(device, gdn_config)
+    if gdn_config.exports_checkpoints:
+        _warm_gdn_checkpoint_export(device, gdn_config)
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
     if (

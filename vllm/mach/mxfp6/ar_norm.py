@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import types
 from collections import Counter
-from importlib import metadata, util
+from importlib import util
 
 import torch
 
 from vllm import envs
+
+from .native_stack import verify_native_stack
 
 ABI = "ar-norm-mxfp8-v1"
 _ROWS = (2, 4, 8, 16, 24, 32)
@@ -33,19 +35,7 @@ def load_library():
     global _loaded
     if _loaded:
         return
-    for package, expected in (
-        ("flashinfer-python", "0.6.18"),
-        ("mxfp6-sm120", "0.2.1"),
-        ("vllm-mach-ar-norm", "0.1.0a1"),
-    ):
-        try:
-            version = metadata.version(package).split("+", 1)[0]
-        except metadata.PackageNotFoundError as exc:
-            raise RuntimeError(f"AR/MXFP8 requires {package}=={expected}") from exc
-        if version != expected:
-            raise RuntimeError(
-                f"AR/MXFP8 requires {package}=={expected}; found {version}"
-            )
+    verify_native_stack("AR/MXFP8", "vllm-mach-ar-norm", needs_mxfp6=True)
     spec = util.find_spec("mach_ar_norm_ext")
     if spec is None or spec.origin is None:
         raise RuntimeError("Build and install native/ar_norm before enabling AR/MXFP8")

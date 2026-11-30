@@ -676,6 +676,31 @@ def _run_w6a8_warmup(
                 return
 
 
+def _warmup_fused_mxfp8_padding(
+    widths: Iterable[tuple[int, torch.device]], dtype: torch.dtype
+) -> None:
+    """Compile both row-group configurations for each model input width."""
+    if dtype != torch.bfloat16 or not current_platform.is_device_capability(120):
+        return
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_fused_padding import (
+        quantize_mxfp8_with_padding,
+        silu_mul_quantize_mxfp8_with_padding,
+    )
+
+    use_padding = os.getenv("VLLM_MXFP8_FUSED_PADDING", "1") == "1"
+    for input_features, device in set(widths):
+        if device.type != "cuda":
+            continue
+        if use_padding and input_features > 0 and input_features % 32 == 0:
+            for rows in (1, 129):
+                x = torch.zeros((rows, input_features), dtype=dtype, device=device)
+                quantize_mxfp8_with_padding(x)
+        if input_features > 0 and input_features % 128 == 0:
+            x = torch.zeros((1, input_features * 2), dtype=dtype, device=device)
+            silu_mul_quantize_mxfp8_with_padding(x)
+
+
 @torch.inference_mode()
 def warmup_mxfp6_sm120(
     models: _W6A8Models,
@@ -700,6 +725,10 @@ def warmup_mxfp6_sm120(
         len(sizes),
     )
     _run_w6a8_warmup(mxfp6, problems, sizes, dtype, autotune=True)
+    _warmup_fused_mxfp8_padding(
+        ((input_features, weight.device) for _, input_features, weight, _ in problems),
+        dtype,
+    )
 
     workspace_stats = mxfp6.finalize_workspace_planning(workspace_device)
     torch.accelerator.synchronize()

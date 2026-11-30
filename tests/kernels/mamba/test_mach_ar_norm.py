@@ -162,13 +162,15 @@ def test_eligibility_is_exact_dense_bf16_sm120_tp2_with_prepared_producers(monke
 
 
 def test_loader_reports_missing_wheel_and_abi_mismatch(monkeypatch):
+    from importlib import metadata
+
     from vllm.mach.mxfp6 import ar_norm
 
     ar_norm._loaded = False
     monkeypatch.setattr(
-        ar_norm.metadata,
+        metadata,
         "version",
-        lambda package: (_ for _ in ()).throw(ar_norm.metadata.PackageNotFoundError()),
+        lambda package: (_ for _ in ()).throw(metadata.PackageNotFoundError()),
     )
     with pytest.raises(RuntimeError, match=r"flashinfer-python==0.6.18"):
         ar_norm.load_library()
@@ -178,7 +180,8 @@ def test_loader_reports_missing_wheel_and_abi_mismatch(monkeypatch):
         "mxfp6-sm120": "0.2.1",
         "vllm-mach-ar-norm": "0.1.0a1",
     }
-    monkeypatch.setattr(ar_norm.metadata, "version", versions.__getitem__)
+    monkeypatch.setattr(metadata, "version", versions.__getitem__)
+    monkeypatch.setattr(ar_norm.torch, "__version__", "2.13.0+cu130")
     monkeypatch.setattr(
         ar_norm.util, "find_spec", lambda _: types.SimpleNamespace(origin="/tmp/x.so")
     )
@@ -191,6 +194,39 @@ def test_loader_reports_missing_wheel_and_abi_mismatch(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="native ABI mismatch"):
         ar_norm.load_library()
+
+
+@pytest.mark.parametrize(
+    "flashinfer,torch_version,mxfp6",
+    [
+        ("0.6.18", "2.13.0+cu130", "0.2.1"),
+        ("0.7.3", "2.14.0+cu130", "0.3.1"),
+    ],
+)
+@pytest.mark.parametrize(
+    "package,old_version,needs_mxfp6",
+    [
+        ("vllm-mach-ar-norm", "0.1.0a1", True),
+        ("vllm-mach-owner-prefill", "0.1.0a1", True),
+        ("vllm-mach-lossless-prefill", "0.1.0a4", False),
+    ],
+)
+def test_native_stack_accepts_matching_abis_and_rejects_mixed_wheels(
+    monkeypatch, flashinfer, torch_version, mxfp6, package, old_version, needs_mxfp6
+):
+    from vllm.mach.mxfp6 import native_stack
+
+    versions = {
+        "flashinfer-python": flashinfer,
+        "mxfp6-sm120": mxfp6,
+        package: old_version if flashinfer == "0.6.18" else "0.2.0",
+    }
+    monkeypatch.setattr(native_stack.metadata, "version", versions.__getitem__)
+    monkeypatch.setattr(native_stack.torch, "__version__", torch_version)
+    native_stack.verify_native_stack("test", package, needs_mxfp6=needs_mxfp6)
+    versions[package] = "0.0.0"
+    with pytest.raises(RuntimeError, match=package):
+        native_stack.verify_native_stack("test", package, needs_mxfp6=needs_mxfp6)
 
 
 def test_prepare_is_idempotent_and_preserves_original_forward(monkeypatch):

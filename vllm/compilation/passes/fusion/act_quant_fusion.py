@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp6_sm120_utils import (
     mxfp6_sm120_silu_quant,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    MXFP8_BLOCK_SIZE,
     mxfp8_e4m3_quantize,
     silu_and_mul_mxfp8_quant,
 )
@@ -293,7 +294,7 @@ class SiluMulMXFP8QuantPattern(VllmPatternReplacement):
         self.silu_and_mul_matcher = MatcherSiluAndMul()
 
     def get_inputs(self) -> list[torch.Tensor]:
-        return self.silu_and_mul_matcher.inputs()
+        return [self.empty_bf16(5, 2 * MXFP8_BLOCK_SIZE)]
 
     @property
     def pattern(self):

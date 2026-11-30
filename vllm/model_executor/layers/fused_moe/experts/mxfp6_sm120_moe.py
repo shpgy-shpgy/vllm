@@ -254,10 +254,18 @@ class Mxfp6Sm120MoERunner(MoERunner):
                 router_logits, _ = self.gate(hidden_states)
 
             with self._sequence_parallel_context():
-                hidden_states, router_logits = self._maybe_dispatch(
+                (
+                    hidden_states,
+                    router_logits,
+                    hidden_states_scale,
+                ) = self._maybe_dispatch(
                     hidden_states,
                     router_logits,
                 )
+                if hidden_states_scale is not None:
+                    raise ValueError(
+                        "Qwen3.5 MXFP6 grouped MoE requires unquantized inputs"
+                    )
                 if not shared_experts_overlapping:
                     self._maybe_apply_shared_experts(
                         shared_experts_input,
@@ -528,7 +536,11 @@ class Mxfp6Sm120Experts(mk.FusedMoEExpertsModular):
     def _supports_parallel_config(
         moe_parallel_config: FusedMoEParallelConfig,
     ) -> bool:
-        return not moe_parallel_config.use_batched_activation_format
+        return not (
+            moe_parallel_config.use_deepep_ll_kernels
+            or moe_parallel_config.use_nixl_ep_kernels
+            or moe_parallel_config.use_deepep_v2_kernels
+        )
 
     @staticmethod
     def _supports_shape(hidden_dim: int) -> bool:
