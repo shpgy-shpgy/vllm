@@ -6,7 +6,7 @@ from importlib import metadata
 
 import torch
 
-_STACKS = {
+_STACKS: dict[str, dict[str, str | tuple[str, ...]]] = {
     "0.6.18": {
         "torch": "2.13.0+cu130",
         "mxfp6-sm120": "0.2.1",
@@ -16,7 +16,7 @@ _STACKS = {
     },
     "0.7.3": {
         "torch": "2.14.0+cu130",
-        "mxfp6-sm120": "0.3.1",
+        "mxfp6-sm120": ("0.3.1", "0.3.2"),
         "vllm-mach-ar-norm": "0.2.0",
         "vllm-mach-owner-prefill": "0.2.0",
         "vllm-mach-lossless-prefill": "0.2.0",
@@ -42,11 +42,11 @@ def verify_native_stack(feature: str, extension: str, *, needs_mxfp6: bool) -> N
     packages = ("mxfp6-sm120", extension) if needs_mxfp6 else (extension,)
     for package in packages:
         expected = stack[package]
+        allowed = expected if isinstance(expected, tuple) else (expected,)
+        requirement = " or ".join(f"{package}=={value}" for value in allowed)
         try:
             version = metadata.version(package).split("+", 1)[0]
         except metadata.PackageNotFoundError as exc:
-            raise RuntimeError(f"{feature} requires {package}=={expected}") from exc
-        if version != expected:
-            raise RuntimeError(
-                f"{feature} requires {package}=={expected}; found {version}"
-            )
+            raise RuntimeError(f"{feature} requires {requirement}") from exc
+        if version not in allowed:
+            raise RuntimeError(f"{feature} requires {requirement}; found {version}")

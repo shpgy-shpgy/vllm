@@ -201,6 +201,7 @@ def test_loader_reports_missing_wheel_and_abi_mismatch(monkeypatch):
     [
         ("0.6.18", "2.13.0+cu130", "0.2.1"),
         ("0.7.3", "2.14.0+cu130", "0.3.1"),
+        ("0.7.3", "2.14.0+cu130", "0.3.2"),
     ],
 )
 @pytest.mark.parametrize(
@@ -227,6 +228,11 @@ def test_native_stack_accepts_matching_abis_and_rejects_mixed_wheels(
     versions[package] = "0.0.0"
     with pytest.raises(RuntimeError, match=package):
         native_stack.verify_native_stack("test", package, needs_mxfp6=needs_mxfp6)
+    if needs_mxfp6:
+        versions[package] = old_version if flashinfer == "0.6.18" else "0.2.0"
+        versions["mxfp6-sm120"] = "0.0.0"
+        with pytest.raises(RuntimeError, match="mxfp6-sm120"):
+            native_stack.verify_native_stack("test", package, needs_mxfp6=True)
 
 
 def test_prepare_is_idempotent_and_preserves_original_forward(monkeypatch):
