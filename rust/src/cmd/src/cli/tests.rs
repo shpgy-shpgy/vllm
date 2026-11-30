@@ -255,7 +255,10 @@ fn serve_args_forward_python_flags_with_separator() {
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
-                        enable_log_requests: false,
+                        enable_log_requests: true,
+                        no_enable_log_requests: false,
+                        enable_server_load_tracking: false,
+                        no_enable_server_load_tracking: false,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -1206,7 +1209,9 @@ fn serve_rejects_log_outputs_without_log_requests() {
         args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
     };
 
-    let error = config(&["--enable-log-outputs"]).validate().unwrap_err();
+    let error = config(&["--enable-log-outputs", "--no-enable-log-requests"])
+        .validate()
+        .unwrap_err();
     assert!(format!("{error:#}").contains("--enable-log-outputs requires --enable-log-requests"));
     assert!(config(&["--enable-log-outputs", "--enable-log-requests"]).validate().is_ok());
 }
@@ -1946,7 +1951,10 @@ fn frontend_args_accept_json() {
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
-                        enable_log_requests: false,
+                        enable_log_requests: true,
+                        no_enable_log_requests: false,
+                        enable_server_load_tracking: false,
+                        no_enable_server_load_tracking: false,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -2879,7 +2887,10 @@ fn serve_args_accept_handshake_aliases() {
                         lora_modules: [],
                         chat_template_content_format: Auto,
                         return_tokens_as_token_ids: false,
-                        enable_log_requests: false,
+                        enable_log_requests: true,
+                        no_enable_log_requests: false,
+                        enable_server_load_tracking: false,
+                        no_enable_server_load_tracking: false,
                         enable_log_outputs: false,
                         enable_log_deltas: true,
                         max_log_len: None,
@@ -3182,7 +3193,8 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
             max_logprobs: None,
             stream_interval: 1,
             api_server_options: ApiServerOptions {
-                enable_log_requests: false,
+                enable_log_requests: true,
+                enable_server_load_tracking: false,
                 log_outputs: OutputLogConfig {
                     outputs: Disabled,
                     max_log_len: None,
@@ -3314,7 +3326,8 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
             max_logprobs: None,
             stream_interval: 1,
             api_server_options: ApiServerOptions {
-                enable_log_requests: false,
+                enable_log_requests: true,
+                enable_server_load_tracking: false,
                 log_outputs: OutputLogConfig {
                     outputs: Disabled,
                     max_log_len: None,
@@ -3559,7 +3572,8 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
             max_logprobs: None,
             stream_interval: 1,
             api_server_options: ApiServerOptions {
-                enable_log_requests: false,
+                enable_log_requests: true,
+                enable_server_load_tracking: false,
                 log_outputs: OutputLogConfig {
                     outputs: Disabled,
                     max_log_len: None,

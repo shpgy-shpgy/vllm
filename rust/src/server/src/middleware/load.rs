@@ -50,7 +50,8 @@ pub async fn track_server_load(
         .get::<MatchedPath>()
         .map_or_else(|| "none", |path| path.as_str());
 
-    if !TRACKED_HANDLERS.contains(&handler) {
+    if !state.api_server_options.enable_server_load_tracking || !TRACKED_HANDLERS.contains(&handler)
+    {
         return next.run(req).await;
     }
 
@@ -60,14 +61,10 @@ pub async fn track_server_load(
     };
     let response = next.run(req).await;
 
-    let (parts, body) = response.into_parts();
-    Response::from_parts(
-        parts,
-        Body::new(LoadTrackedBody {
-            inner: body,
-            _guard: guard,
-        }),
-    )
+    if response.status().is_client_error() || response.status().is_server_error() {
+        return response;
+    }
+    track_body(response, guard)
 }
 
 /// A guard that decrements the server load when dropped.
@@ -83,16 +80,24 @@ impl Drop for ServerLoadGuard {
     }
 }
 
-/// A wrapper around response bodies that tracks server load by holding a
-/// `ServerLoadGuard`, which will decrement the load when the body is fully
-/// consumed and dropped.
-struct LoadTrackedBody {
-    inner: Body,
-    _guard: ServerLoadGuard,
+/// Keep a request-lifetime guard until its response body is sent or dropped.
+pub(super) fn track_body<G: Send + Unpin + 'static>(response: Response, guard: G) -> Response {
+    let (parts, inner) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(TrackedBody {
+            inner,
+            guard: Some(guard),
+        }),
+    )
 }
 
-// Simply delegate all `HttpBody` methods to the inner body.
-impl HttpBody for LoadTrackedBody {
+struct TrackedBody<G> {
+    inner: Body,
+    guard: Option<G>,
+}
+
+impl<G: Unpin> HttpBody for TrackedBody<G> {
     type Data = Bytes;
     type Error = axum::Error;
 
@@ -100,13 +105,16 @@ impl HttpBody for LoadTrackedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let result = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) || self.inner.is_end_stream() {
+            self.guard.take();
+        }
+        result
     }
 
     fn is_end_stream(&self) -> bool {
         self.inner.is_end_stream()
     }
-
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
     }

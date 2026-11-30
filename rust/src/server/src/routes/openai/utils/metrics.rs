@@ -5,6 +5,43 @@ use serde::Serialize;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
 use vllm_llm::RequestTimestamps;
 
+/// Pass sanitized HTTP headers to the generation log, independently of response metrics.
+pub(crate) async fn with_http_generation_log<T>(
+    enabled: bool,
+    request_id: &str,
+    suffix: &str,
+    headers: &axum::http::HeaderMap,
+    submit: impl Future<Output = T>,
+) -> T {
+    use std::fmt::Write as _;
+    if !enabled {
+        return submit.await;
+    }
+    let mut text = String::new();
+    for (key, value) in headers {
+        if matches!(
+            key.as_str(),
+            "accept"
+                | "accept-encoding"
+                | "authorization"
+                | "connection"
+                | "content-type"
+                | "cookie"
+                | "proxy-authorization"
+                | "set-cookie"
+                | "x-api-key"
+                | "x-auth-token"
+        ) {
+            continue;
+        }
+        // Starlette decodes header values as Latin-1.
+        write!(text, "[{key}:").unwrap();
+        text.extend(value.as_bytes().iter().copied().map(char::from));
+        text.push(']');
+    }
+    vllm_llm::with_generation_log_context(format!("{request_id}{suffix}"), text, submit).await
+}
+
 /// Per-request response timing fields matching Python's `PerRequestMetrics`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PerRequestMetrics {

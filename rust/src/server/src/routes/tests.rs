@@ -1547,10 +1547,13 @@ async fn test_app_with_stream_output_specs(
     .await;
     (
         build_router_with_gates(
-            Arc::new(AppState::new(
-                vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
-                chat,
-            )),
+            Arc::new(
+                AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                    .with_api_server_options(ApiServerOptions {
+                        enable_server_load_tracking: true,
+                        ..Default::default()
+                    }),
+            ),
             RouteGates {
                 scale_out: true,
                 ..RouteGates::default()
@@ -1661,13 +1664,13 @@ async fn server_load(app: &axum::Router) -> u64 {
     value["server_load"].as_u64().expect("server_load")
 }
 
-async fn health_status(app: &axum::Router) -> (StatusCode, Bytes) {
+async fn probe_status(app: &axum::Router, path: &str) -> (StatusCode, Bytes) {
     let response = app
         .clone()
         .call(
             Request::builder()
                 .method("GET")
-                .uri("/health")
+                .uri(path)
                 .body(Body::empty())
                 .expect("build request"),
         )
@@ -4818,6 +4821,34 @@ async fn http_metrics_exclude_metrics_route() {
 
     assert_eq!(response.status(), StatusCode::OK);
 
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=1.0.0; charset=utf-8"
+    );
+    let response = app
+        .call(
+            Request::builder()
+                .uri("/runtime-metrics/?name%5B%5D=http_request_duration_highr_seconds_count")
+                .header("accept", "application/openmetrics-text")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/openmetrics-text; version=1.0.0; charset=utf-8"
+    );
+    let scraped = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let text = std::str::from_utf8(&scraped).unwrap();
+    assert!(text.ends_with("# EOF\n"));
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("http_request_duration_highr_seconds_count "))
+    );
+    assert!(!text.contains("http_request_duration_highr_seconds_sum"));
+
     let after = METRICS.render().unwrap();
     assert_eq!(
         metric_delta(
@@ -4986,9 +5017,14 @@ async fn health_endpoint_returns_ok_with_empty_body_when_client_is_healthy() {
     let (app, _state, engine_task) =
         test_health_app_with_engine_script(|_push| boxed_test_future(async move {})).await;
 
-    let (status, body) = health_status(&app).await;
+    let (status, body) = probe_status(&app, "/health").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.is_empty(), "expected empty body, got {:?}", body);
+
+    assert_eq!(
+        probe_status(&app, "/ready").await,
+        (StatusCode::OK, Bytes::new())
+    );
 
     engine_task.await.expect("mock engine task");
 }
@@ -5013,13 +5049,21 @@ async fn health_endpoint_returns_503_after_engine_core_dead_sentinel() {
     .await
     .expect("wait for unhealthy client");
 
-    let (status, body) = health_status(&app).await;
+    let (status, body) = probe_status(&app, "/health").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.is_empty(), "expected empty body, got {:?}", body);
     assert!(matches!(
         state.engine_core_client().health_error().as_deref(),
         Some(vllm_engine_core_client::Error::EngineCoreDead)
     ));
+
+    assert_eq!(
+        probe_status(&app, "/ready").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(b"Service Unavailable")
+        )
+    );
 
     engine_task.await.expect("mock engine task");
 }
@@ -11233,7 +11277,10 @@ where
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target() != "vllm_server::routes::output_log" {
+        if !matches!(
+            event.metadata().target(),
+            "vllm_server::routes::output_log" | "vllm_llm::generation_log"
+        ) {
             return;
         }
         let mut line = event.metadata().level().to_string();
@@ -11594,7 +11641,7 @@ async fn test_app_with_parallel_samples(
 
     let client = EngineCoreClient::connect(
         EngineCoreClientConfig::new_single(handshake_address)
-            .with_model_name("test-model")
+            .with_model_name("parallel-sample-metrics")
             .with_local_input_output_addresses(
                 Some(ipc.input_endpoint()),
                 Some(ipc.output_endpoint()),
@@ -11602,7 +11649,10 @@ async fn test_app_with_parallel_samples(
     )
     .await
     .expect("connect client");
-    let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+    let chat = ChatLlm::from_shared_backend(
+        test_llm(client).with_request_logging(true),
+        Arc::new(FakeChatBackend::new()),
+    );
     (
         build_router(Arc::new(AppState::new(
             vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
@@ -11622,6 +11672,35 @@ fn two_sample_outputs() -> Vec<Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>> 
             (vec![b'o' as u32], Some(EngineCoreFinishReason::Length)),
         ],
     ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn parallel_chat_logs_one_filtered_generation_summary() {
+    let (app, engine, requests) = test_app_with_parallel_samples(two_sample_outputs()).await;
+    let capture = OutputLogCapture::start();
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("x-request-id", "monitoring-test")
+        .header("x-api-key", "secret-value")
+        .body(Body::from(r#"{"model":"Qwen/Qwen1.5-0.5B-Chat","messages":[{"role":"user","content":"hello"}],"n":2,"seed":7}"#)).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    requests.await.unwrap();
+    engine.await.unwrap();
+    let lines = capture.lines();
+    let summaries: Vec<_> =
+        lines.lines().filter(|line| line.contains("message=metrics ")).collect();
+    assert_eq!(summaries.len(), 1, "{lines}");
+    let line = summaries[0];
+    assert!(line.starts_with("WARN "));
+    assert!(
+        line.contains("metrics [x-request-id:monitoring-test][ISL:22][OSL:"),
+        "{line}"
+    );
+    assert!(!line.contains("secret-value"));
+    assert!(line.ends_with("[req_id:chatcmpl-monitoring-test]"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11700,7 +11779,7 @@ async fn chat_completions_n_returns_one_choice_per_seeded_sample() {
             &metrics_before,
             &metrics_after,
             metric,
-            Some("model_name=\"test-model\""),
+            Some("model_name=\"parallel-sample-metrics\""),
         )
     };
     assert_eq!(delta("vllm:request_params_n_count"), 1.0);

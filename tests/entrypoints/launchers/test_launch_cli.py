@@ -1442,8 +1442,61 @@ def test_api_module_honors_api_server_count(monkeypatch):
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.entrypoints.launchers.api_server.entry import main
 
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
     monkeypatch.setattr(sys, "argv", ["api_server", "--api-server-count", "4"])
     with patch.object(ServeSubcommand, "cmd") as dispatch:
         main()
     assert dispatch.call_count == 1
     assert dispatch.call_args.args[0].api_server_count == 4
+
+
+@pytest.mark.parametrize(
+    "module,command",
+    [
+        ("vllm.entrypoints.cli.main", ["serve"]),
+        ("vllm.entrypoints.openai.api_server", []),
+    ],
+)
+@pytest.mark.parametrize("rust_enabled", [None, "0", "1"])
+def test_serve_frontend_default_is_applied_before_validation(
+    module: str, command: list[str], rust_enabled: str | None
+):
+    env = os.environ.copy()
+    env.pop("VLLM_USE_RUST_FRONTEND", None)
+    env["VLLM_TARGET_DEVICE"] = "cpu"
+    if rust_enabled is not None:
+        env["VLLM_USE_RUST_FRONTEND"] = rust_enabled
+
+    result = subprocess.run(
+        [sys.executable, "-m", module, *command, "--grpc-port", "65536"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    expected = (
+        "--grpc-port must be between 0 and 65535"
+        if rust_enabled == "1"
+        else "--grpc-port requires VLLM_USE_RUST_FRONTEND=1 vllm serve"
+    )
+    assert expected in result.stderr
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        argparse.Namespace(headless=True),
+        argparse.Namespace(grpc=True),
+        argparse.Namespace(api_server_count=0),
+    ],
+)
+def test_non_http_serve_modes_do_not_enable_rust_frontend(monkeypatch, args):
+    from vllm.entrypoints.common.startup import configure_serve_frontend
+
+    monkeypatch.delenv("VLLM_USE_RUST_FRONTEND", raising=False)
+
+    assert configure_serve_frontend(args) is False
+    assert "VLLM_USE_RUST_FRONTEND" not in os.environ

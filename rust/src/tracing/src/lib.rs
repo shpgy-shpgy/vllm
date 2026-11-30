@@ -3,8 +3,12 @@
 
 //! Shared tracing subscriber and log formatting for vLLM Rust binaries.
 
+mod non_blocking;
 pub mod timing;
 
+pub use non_blocking::TracingGuard;
+
+use std::sync::{Mutex, OnceLock, Weak};
 use std::{env, fmt, process};
 
 use time::UtcOffset;
@@ -30,25 +34,60 @@ const RESET: &str = "\x1b[0m";
 const VLLM_TIME_FORMAT: &[time::format_description::FormatItem<'static>] =
     format_description!("[month]-[day] [hour]:[minute]:[second]");
 
+#[derive(Default)]
+struct TracingInitState {
+    initialized: bool,
+    guard: Weak<non_blocking::TracingGuardInner>,
+}
+
+static TRACING_INIT: OnceLock<Mutex<TracingInitState>> = OnceLock::new();
+
+fn init_tracing_once(
+    process_label: &str,
+    install: impl FnOnce(non_blocking::NonBlockingWriter),
+) -> TracingGuard {
+    let mut state = TRACING_INIT
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.initialized {
+        return TracingGuard::from_weak(&state.guard);
+    }
+    let (writer, guard) = non_blocking::stderr(process_label);
+    install(writer);
+    state.initialized = true;
+    state.guard = guard.downgrade();
+    guard
+}
+
 /// Install the process-wide vLLM-style tracing subscriber.
-pub fn init_tracing(process_label: &str) {
-    let _ = tracing_subscriber::registry().with(vllm_fmt_layer(process_label)).try_init();
+pub fn init_tracing(process_label: &str) -> TracingGuard {
+    init_tracing_once(process_label, |writer| {
+        let _ = tracing_subscriber::registry()
+            .with(vllm_fmt_layer(process_label, writer))
+            .try_init();
+    })
 }
 
 /// Install the process-wide vLLM-style tracing subscriber, with an
 /// additional layer (e.g. the multimodal preprocessing timing collector).
-pub fn init_tracing_with<L>(process_label: &str, layer: L)
+pub fn init_tracing_with<L>(process_label: &str, layer: L) -> TracingGuard
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
-    let _ = tracing_subscriber::registry()
-        .with(layer)
-        .with(vllm_fmt_layer(process_label))
-        .try_init();
+    init_tracing_once(process_label, |writer| {
+        let _ = tracing_subscriber::registry()
+            .with(layer)
+            .with(vllm_fmt_layer(process_label, writer))
+            .try_init();
+    })
 }
 
 /// The vLLM-style fmt layer filtered by `VLLM_LOGGING_LEVEL` / `RUST_LOG`.
-fn vllm_fmt_layer<S>(process_label: &str) -> impl Layer<S> + Send + Sync + 'static + use<S>
+fn vllm_fmt_layer<S>(
+    process_label: &str,
+    writer: non_blocking::NonBlockingWriter,
+) -> impl Layer<S> + Send + Sync + 'static + use<S>
 where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
@@ -60,7 +99,7 @@ where
 
     tracing_subscriber::fmt::layer()
         .event_format(formatter)
-        .with_writer(std::io::stderr)
+        .with_writer(writer)
         .with_filter(filter)
 }
 
@@ -313,6 +352,107 @@ fn map_python_log_level(level: &str) -> LevelFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repeated_tracing_initialization_reuses_the_writer() {
+        const CHILD_ENV: &str = "VLLM_REPEATED_LOG_INIT_TEST_CHILD";
+        if env::var_os(CHILD_ENV).is_some() {
+            let writers = || {
+                std::fs::read_dir("/proc/self/task")
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| {
+                        std::fs::read_to_string(entry.path().join("comm"))
+                            .is_ok_and(|name| name.trim() == "vllm-log-writer")
+                    })
+                    .count()
+            };
+            let first = init_tracing("First");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        init_tracing("Second")
+                    })
+                })
+                .collect();
+            let guards: Vec<_> = callers.into_iter().map(|t| t.join().unwrap()).collect();
+            assert_eq!(writers(), 1);
+            drop(first);
+            assert_eq!(writers(), 1);
+            tracing::warn!("the shared writer remains active");
+            drop(guards);
+            assert_eq!(writers(), 0);
+            return;
+        }
+
+        let result = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::repeated_tracing_initialization_reuses_the_writer",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn blocked_stderr_does_not_block_logging_callers() {
+        const CHILD_ENV: &str = "VLLM_BLOCKED_LOG_TEST_CHILD";
+        const DONE: &str = "VLLM_BLOCKED_LOG_TEST_DONE";
+        if env::var_os(CHILD_ENV).is_some() {
+            let _guard = init_tracing("BlockedLogTest");
+            let message = "x".repeat(4096);
+            for _ in 0..9000 {
+                tracing::warn!("{message}");
+            }
+            println!("{DONE}");
+            return;
+        }
+
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::blocked_stderr_does_not_block_logging_callers",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("VLLM_LOGGING_LEVEL", "INFO")
+            .env_remove("RUST_LOG")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let _blocked_stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if line.contains(DONE) {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+        });
+        let completed = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(completed, "logging blocked while stderr was not being read");
+    }
 
     #[test]
     fn formatter_prefix_uses_process_label() {

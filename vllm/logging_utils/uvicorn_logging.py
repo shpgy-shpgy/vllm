@@ -6,6 +6,7 @@ import logging
 from typing import Literal
 from urllib.parse import urlparse
 
+from vllm import envs
 from vllm.logging_utils.formatter import JSON_FORMAT
 
 
@@ -89,6 +90,13 @@ def create_uvicorn_log_config(
         >>> uvicorn.run(app, log_config=config)
 
     """
+    stream_handler = (
+        "vllm.logging_utils.async_handler.AsyncStreamHandler"
+        if envs.VLLM_PYTHON_ASYNC_LOGGING
+        else "logging.StreamHandler"
+    )
+    # Python's logging module does not register Uvicorn's TRACE level name.
+    level = 5 if log_level.lower() == "trace" else log_level.upper()
     config = {
         "version": 1,
         "disable_existing_loggers": False,
@@ -112,12 +120,12 @@ def create_uvicorn_log_config(
         "handlers": {
             "default": {
                 "formatter": "default",
-                "class": "logging.StreamHandler",
+                "class": stream_handler,
                 "stream": "ext://sys.stderr",
             },
             "access": {
                 "formatter": "access",
-                "class": "logging.StreamHandler",
+                "class": stream_handler,
                 "stream": "ext://sys.stdout",
                 "filters": ["access_log_filter"],
             },
@@ -125,17 +133,17 @@ def create_uvicorn_log_config(
         "loggers": {
             "uvicorn": {
                 "handlers": ["default"],
-                "level": log_level.upper(),
+                "level": level,
                 "propagate": False,
             },
             "uvicorn.error": {
-                "level": log_level.upper(),
+                "level": level,
                 "handlers": ["default"],
                 "propagate": False,
             },
             "uvicorn.access": {
                 "handlers": ["access"],
-                "level": log_level.upper(),
+                "level": level,
                 "propagate": False,
             },
         },

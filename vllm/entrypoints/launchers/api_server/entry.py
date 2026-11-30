@@ -208,7 +208,10 @@ def main():
         make_arg_parser,
         validate_parsed_serve_args,
     )
-    from vllm.entrypoints.common.startup import cli_env_setup
+    from vllm.entrypoints.common.startup import (
+        cli_env_setup,
+        configure_serve_frontend,
+    )
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     # NOTE(simon):
@@ -221,9 +224,14 @@ def main():
     parser = make_arg_parser(parser)
     args = parser.parse_args()
     configure_logging_from_args(args)
+    use_rust_frontend = configure_serve_frontend(args)
+    if use_rust_frontend:
+        args.subparser = "serve"
     validate_parsed_serve_args(args)
 
-    if args.api_server_count is not None and args.api_server_count > 1:
+    if use_rust_frontend or (
+        args.api_server_count is not None and args.api_server_count > 1
+    ):
         from vllm.entrypoints.cli.serve import ServeSubcommand
 
         ServeSubcommand.cmd(args)

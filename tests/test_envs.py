@@ -65,6 +65,12 @@ def test_api_key_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     assert "VLLM_API_KEY" not in envs.compile_factors()
 
 
+def test_python_async_logging_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "0")
+    assert envs.VLLM_PYTHON_ASYNC_LOGGING is False
+    assert "VLLM_PYTHON_ASYNC_LOGGING" not in envs.compile_factors()
+
+
 def test_ray_bundle_indices_is_not_compile_factor(monkeypatch: pytest.MonkeyPatch):
     # Engines sharing a placement group get different bundle indices but
     # compile the same graphs, so they must share a cache key.

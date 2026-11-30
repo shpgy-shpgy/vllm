@@ -73,6 +73,7 @@ pub async fn completions(
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
 
+    let render_start = std::time::Instant::now();
     let prepared = match prepare_completion_request(
         body,
         &lora_resolution,
@@ -116,12 +117,27 @@ pub async fn completions(
 
     let created = unix_timestamp();
     let api_server_options = state.api_server_options;
-    let text_streams = match state
-        .chat
-        .text()
-        .generate_n(prepared.text_request, prepared.n)
-        .instrument(request_span.clone())
-        .await
+    let text = state.chat.text();
+    let text_request = match text.request_processor().prepare(prepared.text_request) {
+        Ok(request) => request,
+        Err(error) => {
+            return text_submit_error("failed to submit completion request", error).into_response();
+        }
+    };
+    vllm_metrics::METRICS.api_server.observe_render(
+        lora_resolution.model_names.primary(),
+        "completion",
+        render_start,
+    );
+    let text_streams = match super::utils::metrics::with_http_generation_log(
+        api_server_options.enable_log_requests,
+        &prepared.request_id,
+        "-0",
+        &headers,
+        text.generate_prepared_n(text_request, prepared.n),
+    )
+    .instrument(request_span.clone())
+    .await
     {
         Ok(streams) => streams,
         Err(error) => {

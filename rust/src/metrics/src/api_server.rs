@@ -23,6 +23,19 @@ fn http_request_duration_highr_histogram() -> Histogram {
     Histogram::new(HTTP_REQUEST_DURATION_HIGHR_BUCKETS.iter().copied())
 }
 
+fn render_duration_histogram() -> Histogram {
+    Histogram::new([
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+        5.0, 10.0,
+    ])
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct RenderLabels {
+    model_name: String,
+    request_type: &'static str,
+}
+
 fn weight_operation_duration_histogram() -> Histogram {
     Histogram::new([0.01, 0.1, 1.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0])
 }
@@ -66,6 +79,10 @@ pub(crate) type SleepModeOperationGaugeFamily = Family<SleepModeOperationLabels,
 
 /// API-server Prometheus families exported from the HTTP middleware layer.
 pub struct ApiServerMetrics {
+    render_duration: Family<RenderLabels, Histogram, fn() -> Histogram>,
+    pub rust_log_dropped: U64Counter,
+    pub rust_log_write_errors: U64Counter,
+    pub http_sizes: crate::http_sizes::HttpSizes,
     pub http_requests: HttpRequestCounterFamily,
     pub http_request_duration_seconds: HttpHandlerHistogramFamily,
     pub http_request_duration_highr_seconds: Histogram,
@@ -78,10 +95,27 @@ pub struct ApiServerMetrics {
 impl ApiServerMetrics {
     /// Register the API-server metric families into the shared registry.
     pub(crate) fn register(registry: &mut Registry) -> Self {
+        let rust_log_dropped = U64Counter::default();
+        registry.register(
+            "vllm:rust_log_dropped",
+            "Rust frontend log records dropped because the async log queue is full or closed",
+            rust_log_dropped.clone(),
+        );
+        let rust_log_write_errors = U64Counter::default();
+        registry.register(
+            "vllm:rust_log_write_errors",
+            "Errors writing Rust frontend logs to the configured output",
+            rust_log_write_errors.clone(),
+        );
+        let render_duration =
+            Family::new_with_constructor(render_duration_histogram as fn() -> Histogram);
+        registry.register("vllm:request_render_duration_seconds",
+            "Time spent rendering a request, including chat templating, tokenization, and multimodal preprocessing",
+            render_duration.clone());
         let http_requests = HttpRequestCounterFamily::default();
         registry.register(
             "http_requests",
-            "Total number of HTTP requests by method, status, and handler.",
+            "Total number of requests by method, status and handler",
             http_requests.clone(),
         );
 
@@ -90,14 +124,14 @@ impl ApiServerMetrics {
         );
         registry.register(
             "http_request_duration_seconds",
-            "Duration of HTTP requests in seconds grouped by method and handler.",
+            "Latency with only few buckets by handler. Made to be only used if aggregation by handler is important",
             http_request_duration_seconds.clone(),
         );
 
         let http_request_duration_highr_seconds = http_request_duration_highr_histogram();
         registry.register(
             "http_request_duration_highr_seconds",
-            "High-resolution duration of HTTP requests in seconds.",
+            "Latency with many buckets but no API specific labels. Made for more accurate percentile calculations",
             http_request_duration_highr_seconds.clone(),
         );
 
@@ -133,6 +167,10 @@ impl ApiServerMetrics {
         );
 
         Self {
+            render_duration,
+            rust_log_dropped,
+            rust_log_write_errors,
+            http_sizes: Default::default(),
             http_requests,
             http_request_duration_seconds,
             http_request_duration_highr_seconds,
@@ -141,6 +179,16 @@ impl ApiServerMetrics {
             sleep_mode_operation_duration_seconds,
             sleep_mode_operations_in_flight,
         }
+    }
+
+    /// Observe successful prompt preparation once, before engine submission.
+    pub fn observe_render(&self, model: &str, request_type: &'static str, started: Instant) {
+        self.render_duration
+            .get_or_create(&RenderLabels {
+                model_name: model.to_owned(),
+                request_type,
+            })
+            .observe(started.elapsed().as_secs_f64());
     }
 
     /// Track one weight-transfer operation until the returned guard is dropped.
@@ -209,6 +257,18 @@ mod tests {
         let mut rendered = String::new();
         encode(&mut rendered, registry).expect("encode metrics");
         rendered
+    }
+
+    #[test]
+    fn async_log_failures_are_exposed_in_metrics() {
+        let mut registry = Registry::default();
+        let metrics = ApiServerMetrics::register(&mut registry);
+        metrics.rust_log_dropped.inc();
+        metrics.rust_log_write_errors.inc();
+
+        let rendered = rendered_metrics(&registry);
+        assert!(rendered.contains("vllm:rust_log_dropped_total 1"));
+        assert!(rendered.contains("vllm:rust_log_write_errors_total 1"));
     }
 
     #[test]

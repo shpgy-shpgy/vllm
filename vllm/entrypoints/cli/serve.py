@@ -15,7 +15,10 @@ from vllm.entrypoints.common.cli_args import (
     propagate_flash_late_interaction,
     validate_parsed_serve_args,
 )
-from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
+from vllm.entrypoints.common.startup import (
+    VLLM_SUBCMD_PARSER_EPILOG,
+    configure_serve_frontend,
+)
 from vllm.entrypoints.launchers.api_server.entry import run_server, setup_server
 from vllm.entrypoints.launchers.dp_supervisor import run_dp_supervisor
 from vllm.entrypoints.launchers.launcher import create_server_socket
@@ -52,6 +55,7 @@ class ServeSubcommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
+        configure_serve_frontend(args)
         # If model is specified in CLI (as positional arg), it takes precedence
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
@@ -156,6 +160,7 @@ class ServeSubcommand(CLISubcommand):
             uvloop.run(run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        configure_serve_frontend(args)
         validate_parsed_serve_args(args)
 
     def subparser_init(

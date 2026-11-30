@@ -89,7 +89,7 @@ fn main() -> ExitCode {
             "serve" | "frontend" => "RustFrontend",
             _ => "Rust",
         };
-    vllm_tracing::init_tracing(process_label);
+    let _tracing_guard = vllm_tracing::init_tracing(process_label);
 
     let cli = Cli::parse();
 

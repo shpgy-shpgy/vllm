@@ -15,3 +15,13 @@ pub async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
         StatusCode::SERVICE_UNAVAILABLE
     }
 }
+
+pub async fn ready(state: State<Arc<AppState>>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = health(state).await;
+    let mut response = status.into_response();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        *response.body_mut() = axum::body::Body::from("Service Unavailable");
+    }
+    response
+}

@@ -144,6 +144,7 @@ async fn build_state(config: &Config) -> Result<Arc<AppState>> {
         .fingerprint(&client.ready_responses(), client.data_parallel_size());
 
     let llm = EngineCoreLlm::new(client)
+        .with_request_logging(config.api_server_options.enable_log_requests)
         .with_log_stats(config.log_stats_interval.filter(|_| !config.disable_log_stats))
         .with_request_id_randomization(!config.disable_request_id_randomization)
         .with_stream_interval(config.stream_interval);

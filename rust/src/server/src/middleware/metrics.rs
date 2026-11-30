@@ -15,6 +15,9 @@ use vllm_metrics::{HttpHandlerLabels, HttpRequestLabels, METRICS};
 /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/entrypoints/serve/instrumentator/metrics.py#L28-L38>
 const EXCLUDED_HANDLERS: &[&str] = &[
     "/metrics",
+    "/runtime-metrics",
+    "/runtime-metrics/",
+    "/runtime-metrics/{*path}",
     "/health",
     "/load",
     "/ping",
@@ -54,37 +57,86 @@ pub async fn track_http_metrics(req: Request, next: Next) -> Response {
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| "none".to_string(), |path| path.as_str().to_string());
-    let excluded = EXCLUDED_HANDLERS.contains(&handler.as_str());
-    let started_at = Instant::now();
-
+    if EXCLUDED_HANDLERS.contains(&handler.as_str()) {
+        return next.run(req).await;
+    }
+    // Python returns an empty 200 to ASGI on a pre-header disconnect.
+    // Keep the observation alive even when the transport drops the handler.
+    let mut observation = HttpObservation {
+        method,
+        handler,
+        started_at: Instant::now(),
+        status: 200,
+        received_bytes: content_length(req.headers()).unwrap_or(0),
+        sent_bytes: 0,
+    };
     let response = next.run(req).await;
 
-    if excluded {
-        return response;
+    use axum::body::HttpBody as _;
+    observation.status = response.status().as_u16();
+    observation.sent_bytes = content_length(response.headers())
+        .or_else(|| response.body().size_hint().exact())
+        .unwrap_or(0);
+    if response.body().size_hint().exact().is_none() {
+        return super::load::track_body(response, observation);
     }
-
-    let elapsed = started_at.elapsed().as_secs_f64();
-    let status = status_group(response.status().as_u16());
-
-    let metrics = &METRICS.api_server;
-
-    metrics
-        .http_requests
-        .get_or_create(&HttpRequestLabels {
-            method: method.clone(),
-            status,
-            handler: handler.clone(),
-        })
-        .inc();
-
-    metrics
-        .http_request_duration_seconds
-        .get_or_create(&HttpHandlerLabels { method, handler })
-        .observe(elapsed);
-
-    metrics.http_request_duration_highr_seconds.observe(elapsed);
-
+    drop(observation);
     response
+}
+
+fn content_length(headers: &axum::http::HeaderMap) -> Option<u64> {
+    headers.get(axum::http::header::CONTENT_LENGTH)?.to_str().ok()?.parse().ok()
+}
+
+struct HttpObservation {
+    method: String,
+    handler: String,
+    started_at: Instant,
+    status: u16,
+    received_bytes: u64,
+    sent_bytes: u64,
+}
+
+impl Drop for HttpObservation {
+    fn drop(&mut self) {
+        let Self {
+            method,
+            handler,
+            started_at,
+            ..
+        } = self;
+
+        let elapsed = started_at.elapsed().as_secs_f64();
+        let status = status_group(self.status);
+
+        let metrics = &METRICS.api_server;
+
+        metrics.http_sizes.observe(
+            handler,
+            method,
+            status,
+            self.received_bytes,
+            self.sent_bytes,
+        );
+        metrics
+            .http_requests
+            .get_or_create(&HttpRequestLabels {
+                method: method.clone(),
+                status,
+                handler: handler.clone(),
+            })
+            .inc();
+
+        metrics
+            .http_request_duration_seconds
+            .get_or_create(&HttpHandlerLabels {
+                method: std::mem::take(method),
+                handler: std::mem::take(handler),
+            })
+            .observe(elapsed);
+
+        metrics.http_request_duration_highr_seconds.observe(elapsed);
+    }
 }
 
 fn status_group(status: u16) -> &'static str {

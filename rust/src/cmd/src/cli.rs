@@ -424,9 +424,23 @@ pub struct SharedRuntimeArgs {
 
     /// Log a summary line for each completed request, including prompt/output
     /// token counts and finish reason.
-    #[arg(long)]
-    #[serde(default)]
+    #[arg(long, action = ArgAction::Set, default_value_t = true, default_missing_value = "true", num_args = 0..=1, require_equals = true, overrides_with = "no_enable_log_requests")]
+    #[serde(default = "default_true")]
     pub enable_log_requests: bool,
+
+    /// Disable per-request logs, including the terminal metrics warning.
+    #[arg(long, overrides_with = "enable_log_requests")]
+    #[serde(skip)]
+    pub no_enable_log_requests: bool,
+
+    /// Track frontend in-flight inference requests for /load.
+    #[arg(long, action = ArgAction::Set, default_value_t = false, default_missing_value = "true", num_args=0..=1, require_equals=true, overrides_with="no_enable_server_load_tracking")]
+    #[serde(default)]
+    pub enable_server_load_tracking: bool,
+
+    #[arg(long, overrides_with = "enable_server_load_tracking")]
+    #[serde(skip)]
+    pub no_enable_server_load_tracking: bool,
 
     /// If set to True, log model outputs (generations). Output text and
     /// finish reasons are logged at INFO, while output token IDs are logged at
@@ -444,7 +458,7 @@ pub struct SharedRuntimeArgs {
         default_missing_value = "true",
         num_args = 0..=1
     )]
-    #[serde(default = "default_enable_log_deltas")]
+    #[serde(default = "default_true")]
     pub enable_log_deltas: bool,
 
     /// Max number of prompt characters or prompt ID numbers being printed in
@@ -997,7 +1011,9 @@ impl SharedRuntimeArgs {
 
     fn api_server_options(&self) -> ApiServerOptions {
         ApiServerOptions {
-            enable_log_requests: self.enable_log_requests,
+            enable_log_requests: self.enable_log_requests && !self.no_enable_log_requests,
+            enable_server_load_tracking: self.enable_server_load_tracking
+                && !self.no_enable_server_load_tracking,
             log_outputs: OutputLogConfig {
                 outputs: match (self.enable_log_outputs, self.enable_log_deltas) {
                     (false, _) => OutputLogging::Disabled,
@@ -1074,7 +1090,7 @@ fn default_engine_ready_timeout_secs() -> u64 {
     600
 }
 
-fn default_enable_log_deltas() -> bool {
+fn default_true() -> bool {
     true
 }
 

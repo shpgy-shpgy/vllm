@@ -2,6 +2,34 @@
 
 vLLM provides an HTTP server that implements OpenAI's [Completions API](https://platform.openai.com/docs/api-reference/completions), [Chat API](https://platform.openai.com/docs/api-reference/chat), and more! This functionality lets you serve models and interact with them using an HTTP client.
 
+In this distribution, `vllm serve` and the legacy
+`python -m vllm.entrypoints.openai.api_server` command use the Python HTTP
+frontend by default. Set `VLLM_USE_RUST_FRONTEND=1` to select the experimental
+Rust HTTP frontend; the `vllm-rs` executable must be built for the current vLLM
+source. Offline `LLM`, headless engines, and the Python `--grpc` server do not
+select the Rust HTTP frontend. The Rust frontend does not yet support every
+Python frontend feature.
+
+Rust frontend logs are written by one background thread per process, shared
+across repeated tracing initialization. It holds at most 8,192 queued records
+plus one being written, with 16 MiB of record data in total. When the queue is
+full or a record exceeds that byte limit, the record is dropped
+rather than blocking a request. Monitor `vllm:rust_log_dropped_total` and
+`vllm:rust_log_write_errors_total` on `/metrics`; a drop warning is also
+written when the output resumes. Graceful shutdown waits up to 500 ms for
+queued logs. These metrics cover the Rust frontend only.
+
+The built-in Python vLLM and Uvicorn stream handlers also write in background
+threads. Within each process, handlers using the same stream object share one
+writer and queue, including across logging reconfiguration. The default
+`stdout` and `stderr` therefore use at most one writer each. Each shared queue
+holds up to 8,192 queued records plus one being written, with 16 MiB of
+formatted log strings in total. When the queue fills, records are dropped and
+a warning is printed once output resumes. Handler statistics report the
+shared stream's counters. Set `VLLM_PYTHON_ASYNC_LOGGING=0` to use synchronous
+built-in handlers. Custom logging configurations are not changed, and direct
+writes from other libraries are not handled by these queues.
+
 !!! warning "API key authentication does not protect every endpoint"
     The `--api-key` option (or `VLLM_API_KEY` environment variable) only
     authenticates requests to endpoints under the `/v1`, `/v2`, `/inference`, and

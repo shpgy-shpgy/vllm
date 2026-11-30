@@ -487,6 +487,17 @@ impl ChatLlm {
         request: ChatRequest,
         n: NonZeroU32,
     ) -> Result<Vec<ChatEventStream>> {
+        self.chat_n_with_render_observer(request, n, || {}).await
+    }
+
+    /// Notify the caller when templating, multimodal preprocessing and tokenization
+    /// finish, before waiting for engine submission.
+    pub async fn chat_n_with_render_observer(
+        &self,
+        request: ChatRequest,
+        n: NonZeroU32,
+        rendered: impl FnOnce(),
+    ) -> Result<Vec<ChatEventStream>> {
         let PreparedChatRequest {
             text_request,
             output_processors,
@@ -494,6 +505,7 @@ impl ChatLlm {
         } = self.processor.prepare(request, n, self.text.request_processor()).await?;
         let request_id = text_request.request_id.clone();
         let prepared = self.text.request_processor().prepare(text_request)?;
+        rendered();
         let sampling = prepared.effective_sampling();
         let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
 

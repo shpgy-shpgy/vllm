@@ -398,15 +398,6 @@ pub struct ServerUnsupportedArgs {
     #[arg(long, /* env = "VLLM_LOGGING_CONFIG_PATH" */)]
     pub log_config_file: Option<Unsupported>,
 
-    /// If set to True, enable tracking server_load_metrics in the app state.
-    #[arg(
-        long,
-        visible_alias = "no-enable-server-load-tracking",
-        default_missing_value = "true",
-        num_args = 0..=1
-    )]
-    pub enable_server_load_tracking: Option<Noop>,
-
     /// If set to True, including usage on every request.
     #[arg(
         long,

@@ -233,6 +233,10 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
 
         vllm_handler = logging_config["handlers"]["vllm"]
         # Refresh these values in case env vars have changed.
+        if envs.VLLM_PYTHON_ASYNC_LOGGING:
+            vllm_handler["class"] = (
+                "vllm.logging_utils.async_handler.AsyncStreamHandler"
+            )
         vllm_handler["level"] = log_level
         vllm_handler["stream"] = envs.VLLM_LOGGING_STREAM
         for formatter in logging_config["formatters"].values():

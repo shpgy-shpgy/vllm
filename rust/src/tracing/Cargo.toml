@@ -9,6 +9,7 @@ license.workspace = true
 time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+vllm-metrics.workspace = true
 
 [lints]
 workspace = true

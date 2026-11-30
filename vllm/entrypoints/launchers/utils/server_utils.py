@@ -34,8 +34,8 @@ def get_uvicorn_log_config(args: Namespace) -> dict | None:
 
     Priority:
     1. If log_config_file is specified, use it
-    2. If disable_access_log_for_endpoints or JSON formatting is specified,
-       create a config with the requested filter and format
+    2. Use the built-in config for asynchronous logging, endpoint filtering,
+       or JSON formatting
     3. Otherwise, return None (use uvicorn defaults)
     """
     # First, try to load from file if specified
@@ -52,7 +52,19 @@ def get_uvicorn_log_config(args: Namespace) -> dict | None:
     formatter: LogFormatter = (
         logging_config.formatter if logging_config is not None else "text"
     )
-    if args.disable_access_log_for_endpoints or formatter == "json":
+    configure_logging = (
+        logging_config.configure_logging
+        if logging_config is not None
+        else envs.VLLM_CONFIGURE_LOGGING
+    )
+    custom_logging = log_config_file or (
+        logging_config is None and envs.VLLM_LOGGING_CONFIG_PATH
+    )
+    if (
+        args.disable_access_log_for_endpoints
+        or formatter == "json"
+        or (envs.VLLM_PYTHON_ASYNC_LOGGING and configure_logging and not custom_logging)
+    ):
         from vllm.logging_utils import create_uvicorn_log_config
 
         excluded_paths = [

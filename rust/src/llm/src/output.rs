@@ -332,6 +332,7 @@ pub struct GenerateOutputStream {
     /// Removes this request's external→internal tracking edge on drop. Held for
     /// its `Drop` side effect only; never read directly.
     _request_guard: RequestGuard,
+    generation_log: Option<Arc<crate::generation_log::GenerationLog>>,
 }
 
 impl GenerateOutputStream {
@@ -343,6 +344,7 @@ impl GenerateOutputStream {
         raw_stream: EngineCoreOutputStream,
         request_metrics: RequestMetricsTracker,
         request_guard: RequestGuard,
+        generation_log: Option<Arc<crate::generation_log::GenerationLog>>,
     ) -> Self {
         Self {
             remote_prefill_cached_tokens,
@@ -357,6 +359,7 @@ impl GenerateOutputStream {
             num_output_tokens: 0,
             routed_experts_chunks: Vec::new(),
             _request_guard: request_guard,
+            generation_log,
         }
     }
 
@@ -471,7 +474,16 @@ impl GenerateOutputStream {
             timestamps: self.request_metrics.timestamps(),
         };
 
+        if output.finished() && !rejected {
+            self.finish_generation_log();
+        }
         Ok(output)
+    }
+
+    fn finish_generation_log(&mut self) {
+        if let Some(log) = self.generation_log.take() {
+            log.finish_child(&self.request_metrics);
+        }
     }
 
     /// Concatenate the routed-expert rows received so far along the token
@@ -554,6 +566,7 @@ impl Drop for GenerateOutputStream {
         // matching terminal request metrics here so frontend-driven aborts are still
         // visible as `finished_reason=...` instead of disappearing from observability
         // entirely.
+        self.finish_generation_log();
         let finish_reason = match AbortCause::current() {
             AbortCause::DroppedStream => FinishReason::Abort,
             AbortCause::StopStringMatched => FinishReason::Stop(None),

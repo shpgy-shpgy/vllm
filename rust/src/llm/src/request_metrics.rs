@@ -382,6 +382,16 @@ impl RequestMetricsTracker {
         }
     }
 
+    pub(crate) fn generation_sample(&self) -> Option<crate::generation_log::GenerationSample> {
+        self.handles.events.as_ref()?;
+        Some(crate::generation_log::GenerationSample {
+            tokens: self.num_generation_tokens,
+            ttft: self.first_token_latency,
+            inference: self.last_token_ts - self.scheduled_ts,
+            queue: self.scheduled_ts - self.queued_ts,
+        })
+    }
+
     /// Engine lifecycle timestamps recorded so far.
     pub(crate) fn timestamps(&self) -> RequestTimestamps {
         RequestTimestamps {

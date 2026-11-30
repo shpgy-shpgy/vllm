@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     VLLM_DO_NOT_TRACK: bool = False
     VLLM_USAGE_SOURCE: str = "production"
     VLLM_CONFIGURE_LOGGING: bool = True
+    VLLM_PYTHON_ASYNC_LOGGING: bool = True
     VLLM_LOGGING_LEVEL: str = "INFO"
     VLLM_LOGGING_PREFIX: str = ""
     VLLM_LOGGING_STREAM: str = "ext://sys.stdout"
@@ -1046,6 +1047,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #    or the configuration file specified by VLLM_LOGGING_CONFIG_PATH
     "VLLM_CONFIGURE_LOGGING": lambda: bool(
         int(os.getenv("VLLM_CONFIGURE_LOGGING", "1"))
+    ),
+    # Set to 0 to keep the built-in Python stream handlers synchronous.
+    "VLLM_PYTHON_ASYNC_LOGGING": lambda: bool(
+        int(os.getenv("VLLM_PYTHON_ASYNC_LOGGING", "1"))
     ),
     "VLLM_LOGGING_CONFIG_PATH": lambda: os.getenv("VLLM_LOGGING_CONFIG_PATH"),
     # this is used for configuring the default logging level
@@ -2877,6 +2882,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_NO_USAGE_STATS",
         "VLLM_DO_NOT_TRACK",
         "VLLM_LOGGING_LEVEL",
+        "VLLM_PYTHON_ASYNC_LOGGING",
         "VLLM_LOGGING_PREFIX",
         "VLLM_LOGGING_STREAM",
         "VLLM_LOGGING_CONFIG_PATH",

@@ -4,6 +4,8 @@
 mod access_log;
 mod auth;
 mod cors;
+mod deadline;
+pub(crate) use deadline::cancellable_post;
 mod error_log;
 mod load;
 mod metrics;

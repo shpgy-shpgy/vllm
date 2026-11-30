@@ -73,6 +73,7 @@ pub async fn chat_completions(
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state.resolve_model_with_loras(requested_model).await;
 
+    let render_start = std::time::Instant::now();
     let prepared = match prepare_chat_request(body, &lora_resolution, request_context) {
         Ok(prepared) => prepared,
         Err(error) => return error.into_response(),
@@ -101,11 +102,21 @@ pub async fn chat_completions(
     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
 
     let n = prepared.n;
-    let chat_streams = match state
-        .chat
-        .chat_n(prepared.chat_request, n)
-        .instrument(request_span.clone())
-        .await
+    let chat_streams = match super::utils::metrics::with_http_generation_log(
+        api_server_options.enable_log_requests,
+        &prepared.request_id,
+        "",
+        &headers,
+        state.chat.chat_n_with_render_observer(prepared.chat_request, n, || {
+            vllm_metrics::METRICS.api_server.observe_render(
+                lora_resolution.model_names.primary(),
+                "chat",
+                render_start,
+            );
+        }),
+    )
+    .instrument(request_span.clone())
+    .await
     {
         Ok(streams) => streams,
         Err(error) => {

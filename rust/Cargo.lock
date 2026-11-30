@@ -5786,7 +5786,9 @@ version = "0.1.0"
 dependencies = [
  "expect-test",
  "itertools 0.14.0",
+ "parking_lot",
  "prometheus-client",
+ "rustix",
  "serde",
  "serde_json",
 ]
@@ -5862,6 +5864,7 @@ dependencies = [
  "clap",
  "educe",
  "expect-test",
+ "flate2",
  "futures",
  "http-body",
  "hyper",
@@ -5970,6 +5973,7 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
+ "vllm-metrics",
 ]
 
 [[package]]

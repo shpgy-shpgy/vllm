@@ -68,7 +68,9 @@ pub enum CoordinatorMode {
 #[educe(Default)]
 pub struct ApiServerOptions {
     /// Log a summary line for each completed request.
+    #[educe(Default = true)]
     pub enable_log_requests: bool,
+    pub enable_server_load_tracking: bool,
     /// Which generated outputs to log (`--enable-log-outputs`), and how much
     /// of each (`--max-log-len`).
     pub log_outputs: OutputLogConfig,

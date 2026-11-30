@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, LazyLock};
 
-use prometheus_client::encoding::text::encode;
+use prometheus_client::encoding::text::encode_registry;
 use prometheus_client::metrics::counter::Counter;
 pub use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
@@ -15,12 +16,17 @@ use crate::buckets::BucketConfig;
 
 mod api_server;
 mod buckets;
+mod exposition;
 mod histogram;
+mod http_sizes;
+#[cfg(target_os = "linux")]
+mod process;
 mod request;
 mod scheduler;
 
 pub use api_server::*;
 pub use buckets::{BucketFamily, CustomHistogramBuckets, FamilyHistogram};
+pub use exposition::escape_dotted_names;
 pub use histogram::Histogram;
 pub use request::*;
 pub use scheduler::*;
@@ -69,9 +75,26 @@ impl Metrics {
     /// Render the current metrics registry into Prometheus/OpenMetrics text
     /// format.
     pub fn render(&self) -> Result<String, fmt::Error> {
+        self.render_filtered(true, &HashSet::new())
+    }
+
+    /// Render the selected sample names (all when empty) using the negotiated format.
+    pub fn render_filtered(
+        &self,
+        openmetrics: bool,
+        names: &HashSet<String>,
+    ) -> Result<String, fmt::Error> {
         let mut output = String::new();
-        encode(&mut output, &self.registry)?;
-        Ok(output)
+        encode_registry(&mut output, &self.registry)?;
+        self.api_server.http_sizes.encode(&mut output)?;
+        #[cfg(target_os = "linux")]
+        process::encode(&mut output)?;
+        Ok(exposition::exposition(
+            &output,
+            openmetrics,
+            names,
+            &self.api_server.http_sizes,
+        ))
     }
 
     /// Replace the default buckets of the families in `custom`, as

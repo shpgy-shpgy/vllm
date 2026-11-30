@@ -17,6 +17,7 @@ use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_metrics::METRICS;
 
 mod error;
+mod generation_log;
 mod inflight;
 mod log_stats;
 mod output;
@@ -24,6 +25,8 @@ mod request;
 mod request_metrics;
 
 pub use error::{Error, Result};
+use generation_log::GenerationLog;
+pub use generation_log::with_generation_log_context;
 pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage, WeightVersionSpan,
@@ -125,6 +128,7 @@ pub struct EngineCoreLlm {
     info: LlmInfo,
     randomize_request_id: bool,
     stream_interval: NonZeroU32,
+    log_requests: bool,
     stats_logger: Option<StatsLogger>,
     inflight: InflightRequests,
     /// Request metric handles per connected engine index, resolved at
@@ -161,10 +165,16 @@ impl EngineCoreLlm {
             info,
             randomize_request_id: true,
             stream_interval: NonZeroU32::MIN,
+            log_requests: false,
             stats_logger: None,
             inflight: InflightRequests::new(),
             request_metric_handles,
         }
+    }
+
+    pub fn with_request_logging(mut self, enabled: bool) -> Self {
+        self.log_requests = enabled;
+        self
     }
 
     /// Enable periodic stats logging at the given interval, or disable it with
@@ -233,6 +243,13 @@ impl EngineCoreLlm {
         req.sampling_params.stream_interval =
             (stream_interval > NonZeroU32::MIN).then_some(stream_interval);
 
+        let log = self.log_requests.then(|| {
+            Arc::new(GenerationLog::new(
+                &req.request_id,
+                req.prompt_token_ids.len(),
+                n.get(),
+            ))
+        });
         let prepared = req.prepare(self.randomize_request_id)?;
         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
         let prompt_token_ids = prepared.prompt_token_ids;
@@ -245,6 +262,7 @@ impl EngineCoreLlm {
                     &prompt_token_ids,
                     remote_prefill_cached_tokens,
                     None,
+                    log,
                 )
                 .await?;
             return Ok(vec![stream]);
@@ -269,6 +287,7 @@ impl EngineCoreLlm {
                     &prompt_token_ids,
                     remote_prefill_cached_tokens,
                     Some(parallel_sampling.clone()),
+                    log.clone(),
                 )
                 .await?,
             );
@@ -283,6 +302,7 @@ impl EngineCoreLlm {
         prompt_token_ids: &Arc<[u32]>,
         remote_prefill_cached_tokens: Option<usize>,
         parallel_sampling: Option<Arc<ParallelSamplingStats>>,
+        log: Option<Arc<GenerationLog>>,
     ) -> Result<GenerateOutputStream> {
         let external_request_id = engine_request
             .external_req_id
@@ -320,6 +340,7 @@ impl EngineCoreLlm {
             stream,
             request_metrics,
             guard,
+            log,
         ))
     }
 

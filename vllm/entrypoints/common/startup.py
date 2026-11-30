@@ -13,6 +13,19 @@ from vllm.logger import current_formatter_type, init_logger
 logger = init_logger(__name__)
 
 
+def configure_serve_frontend(args: Namespace) -> bool:
+    """Use the Rust HTTP frontend only when explicitly enabled."""
+    api_server_count = getattr(args, "api_server_count", None)
+    if (
+        getattr(args, "headless", False)
+        or getattr(args, "grpc", False)
+        or (api_server_count is not None and api_server_count < 1)
+    ):
+        return False
+
+    return envs.VLLM_USE_RUST_FRONTEND
+
+
 def log_version_and_model(lgr: Logger, version: str, model_name: str) -> None:
     if envs.VLLM_DISABLE_LOG_LOGO or (formatter := current_formatter_type(lgr)) is None:
         message = "vLLM server version %s, serving model %s"

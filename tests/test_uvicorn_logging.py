@@ -2,12 +2,70 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for Uvicorn logging configuration and access log filtering."""
 
+import json
 import logging
+import subprocess
+import sys
+from argparse import Namespace
 
 from vllm.logging_utils.uvicorn_logging import (
     UvicornAccessLogFilter,
     create_uvicorn_log_config,
 )
+
+
+def test_builtin_server_logging_respects_async_switch_and_custom_config(
+    monkeypatch, tmp_path
+):
+    from vllm.config import LoggingConfig
+    from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
+
+    args = Namespace(
+        logging_config=LoggingConfig(),
+        log_config_file=None,
+        disable_access_log_for_endpoints=None,
+        uvicorn_log_level="info",
+    )
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "1")
+    config = get_uvicorn_log_config(args)
+    assert config["handlers"]["access"]["class"].endswith("AsyncStreamHandler")
+
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "0")
+    assert get_uvicorn_log_config(args) is None
+
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "1")
+    args.logging_config = LoggingConfig(configure_logging=False)
+    assert get_uvicorn_log_config(args) is None
+
+    custom = {"version": 1, "handlers": {"custom": {"class": "logging.NullHandler"}}}
+    path = tmp_path / "logging.json"
+    path.write_text(json.dumps(custom))
+    args.logging_config = LoggingConfig(pylogging_config_file=str(path))
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "1")
+    assert get_uvicorn_log_config(args) == custom
+
+
+def test_automatic_uvicorn_async_respects_bootstrap_logging_environment(
+    monkeypatch, tmp_path
+):
+    from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
+
+    args = Namespace(
+        logging_config=None,
+        log_config_file=None,
+        disable_access_log_for_endpoints=None,
+        uvicorn_log_level="info",
+    )
+    monkeypatch.setenv("VLLM_PYTHON_ASYNC_LOGGING", "1")
+    monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "0")
+    monkeypatch.delenv("VLLM_LOGGING_CONFIG_PATH", raising=False)
+    assert get_uvicorn_log_config(args) is None
+
+    monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "1")
+    path = tmp_path / "logging.json"
+    path.write_text(json.dumps({"version": 1}))
+    monkeypatch.setenv("VLLM_LOGGING_CONFIG_PATH", str(path))
+    assert get_uvicorn_log_config(args) is None
 
 
 class TestUvicornAccessLogFilter:
@@ -235,6 +293,26 @@ class TestCreateUvicornLogConfig:
         assert config["loggers"]["uvicorn"]["level"] == "DEBUG"
         assert config["loggers"]["uvicorn.access"]["level"] == "DEBUG"
         assert config["loggers"]["uvicorn.error"]["level"] == "DEBUG"
+
+    def test_trace_level_is_accepted_by_python_logging(self):
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import logging, uvicorn; "
+                    "from vllm.logging_utils.uvicorn_logging import "
+                    "create_uvicorn_log_config; "
+                    "uvicorn.Config(app=None, log_level='trace', "
+                    "log_config=create_uvicorn_log_config(log_level='trace')); "
+                    "assert logging.getLogger('uvicorn').level == 5"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
 
     def test_config_with_empty_excluded_paths(self):
         """Config should work with empty excluded paths."""

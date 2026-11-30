@@ -114,6 +114,7 @@ async fn tokenize_chat(
 
 pub async fn detokenize(
     State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
     ValidatedJson(body): ValidatedJson<DetokenizeRequest>,
 ) -> Response {
     if let Err(error) = state.base_model_names().check(body.model.as_deref()) {

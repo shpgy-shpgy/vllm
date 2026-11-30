@@ -34,10 +34,21 @@ use crate::utils::{resolve_request_context, unix_timestamp};
 pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(health))
+        .route("/metrics", get(super::metrics::scrape))
+        .route("/runtime-metrics", get(super::metrics::runtime_scrape))
+        .route("/runtime-metrics/", get(super::metrics::runtime_scrape))
+        .route(
+            "/runtime-metrics/{*path}",
+            get(super::metrics::runtime_scrape),
+        )
         .route("/ping", get(health).post(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions/render", post(render_chat))
         .route("/v1/completions/render", post(render_completion))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::track_http_metrics,
+        ))
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
 }
@@ -161,6 +172,7 @@ async fn render_chat(
     headers: HeaderMap,
     ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
+    let render_start = std::time::Instant::now();
     let model = response_model(&state, body.model.as_deref());
     let n = body.n;
     let stream = body.stream;
@@ -183,7 +195,7 @@ async fn render_chat(
         .await
         .map_err(|error| ApiError::invalid_request(error.to_report_string(), None))?
         .text_request;
-    Ok(Json(lower_render_request(
+    let request = lower_render_request(
         &state,
         text_request,
         model,
@@ -191,7 +203,13 @@ async fn render_chat(
         stream,
         stream_options,
         return_token_ids,
-    )?))
+    )?;
+    vllm_metrics::METRICS.api_server.observe_render(
+        state.served_model_names.primary(),
+        "chat",
+        render_start,
+    );
+    Ok(Json(request))
 }
 
 async fn render_completion(
@@ -199,6 +217,7 @@ async fn render_completion(
     headers: HeaderMap,
     ValidatedJson(body): ValidatedJson<CompletionRequest>,
 ) -> Result<Json<Vec<GenerateRequest>>, ApiError> {
+    let render_start = std::time::Instant::now();
     let model = response_model(&state, body.model.as_deref());
     let n = body.n;
     let stream = body.stream;
@@ -218,7 +237,7 @@ async fn render_completion(
         text_request.sampling_params.max_tokens,
         state.text.max_model_len(),
     )?;
-    Ok(Json(vec![lower_render_request(
+    let request = lower_render_request(
         &state,
         text_request,
         model,
@@ -226,5 +245,11 @@ async fn render_completion(
         stream,
         stream_options,
         return_token_ids,
-    )?]))
+    )?;
+    vllm_metrics::METRICS.api_server.observe_render(
+        state.served_model_names.primary(),
+        "completion",
+        render_start,
+    );
+    Ok(Json(vec![request]))
 }

@@ -137,14 +137,24 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
     let mut router = Router::new()
         // Health & monitoring
         .route("/health", get(health::health))
+        .route("/ready", get(health::ready))
+        .route("/runtime-metrics", get(metrics::runtime_scrape))
+        .route("/runtime-metrics/", get(metrics::runtime_scrape))
+        .route("/runtime-metrics/{*path}", get(metrics::runtime_scrape))
         .route("/metrics", get(metrics::scrape))
         .route("/load", get(load::load))
         .route("/version", get(version::version))
         .route("/kv_event_sources", get(kv_event_sources::kv_event_sources))
         // OpenAI-compatible endpoints
         .route("/v1/models", get(openai::list_models))
-        .route("/v1/completions", post(openai::completions))
-        .route("/v1/chat/completions", post(openai::chat_completions))
+        .route(
+            "/v1/completions",
+            middleware::cancellable_post(openai::completions),
+        )
+        .route(
+            "/v1/chat/completions",
+            middleware::cancellable_post(openai::chat_completions),
+        )
         // TODO: implement the Anthropic Messages API.
         .route("/v1/messages", post(not_supported))
         .route("/v1/messages/count_tokens", post(not_supported))
@@ -156,7 +166,10 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
         // TODO: implement elastic EP scaling.
         .route("/scale_elastic_ep", post(not_supported))
         .route("/is_scaling_elastic_ep", post(not_supported))
-        .route("/v1/responses", post(openai::create_responses))
+        .route(
+            "/v1/responses",
+            middleware::cancellable_post(openai::create_responses),
+        )
         .route(
             "/v1/responses/{response_id}",
             get(openai::retrieve_response),
@@ -168,11 +181,20 @@ fn build_router_with_gates(state: Arc<AppState>, gates: RouteGates) -> Router {
         // TODO: implement generative scoring.
         .route("/generative_scoring", post(not_supported))
         // vLLM specific endpoints
-        .route("/tokenize", post(tokenize::tokenize))
-        .route("/detokenize", post(tokenize::detokenize));
+        .route(
+            "/tokenize",
+            middleware::cancellable_post(tokenize::tokenize),
+        )
+        .route(
+            "/detokenize",
+            middleware::cancellable_post(tokenize::detokenize),
+        );
 
     if gates.scale_out {
-        router = router.route("/inference/v1/generate", post(inference::generate));
+        router = router.route(
+            "/inference/v1/generate",
+            middleware::cancellable_post(inference::generate),
+        );
         // TODO: implement the remaining scale-out routes.
         for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
             router = router.route(path, post(not_supported));

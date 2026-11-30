@@ -31,6 +31,42 @@ Then query the endpoint to get the latest metrics from the server:
     ...
     ```
 
+## Service monitoring in the Python and Rust frontends
+
+Scrape `/metrics` for Prometheus text. The same frontend registry is available
+at `/runtime-metrics`, which supports OpenMetrics negotiation, gzip and repeated
+`name[]` sample filters. For example:
+
+```bash
+curl -sG http://localhost:8000/runtime-metrics \
+  --data-urlencode 'name[]=http_requests_total' \
+  -H 'Accept: application/openmetrics-text'
+```
+
+The HTTP request counter groups responses by handler, method and status class.
+Request and response size summaries report Content-Length by handler, with a
+zero observation for a body of unknown length (including SSE). Both latency
+histograms include the lifetime of a streaming response. Scraping either
+metrics endpoint is excluded from HTTP request counts. On Linux, `process_*`
+samples measure the serving frontend process. Interpreter and optional engine
+collectors depend on the runtime and configuration.
+
+`GET /ready` returns 200 when the engine is healthy and 503 with
+`Service Unavailable` when it is unhealthy. With
+`--enable-server-load-tracking`, `/load` includes active streaming requests.
+A positive `x-upstream-timeout-ms` header on chat or completion requests
+sets a deadline until response headers are available. Expiry returns HTTP 504.
+
+Request logging is enabled by default. Each generate call emits one
+`WARNING` message beginning with `metrics`, followed by filtered HTTP
+headers and `[ISL][OSL][TTFT][E2E][QUEUE_TIME][req_id]` key/value fields.
+ISL and OSL count tokens. TTFT starts at request arrival, E2E runs from
+scheduling to the last token, and QUEUE_TIME runs from enqueue to scheduling.
+Times are in milliseconds with two decimal places. If engine statistics are
+unavailable, OSL is `-1` and each time is `-1000.00`. Parallel sampling emits
+one line with the terminal sample's statistics. Use `--no-enable-log-requests`
+to disable request logs.
+
 The following metrics are exposed:
 
 ## General Metrics
