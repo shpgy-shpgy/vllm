@@ -126,6 +126,13 @@ def quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return y, scales
 
 
+def _is_mach_sm120_mxfp8_kernel(kernel: object) -> bool:
+    return (
+        type(kernel).__name__ == "Mxfp8Sm120LinearKernel"
+        and type(kernel).__module__ == "vllm_mach.mxfp6.dense_mxfp8"
+    )
+
+
 def _down_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -148,6 +155,10 @@ def _down_impl(
             _unfused_producer(x),
             is_sf_swizzled_layout=True,
         )
+    if backend == "mach-sm120-native":
+        from vllm_mach.mxfp6.dense_mxfp8 import _packed_gemm
+
+        return _packed_gemm(values, weight, sf, scales)
     if backend == "mach-2b-native":
         from .two_b_native import gemm
 
@@ -227,6 +238,8 @@ def prepare_model(model, config) -> int:
         ):
             continue
         up, down = mlp.gate_up_proj, mlp.down_proj
+        down_kernel = linear_kernel(down)
+        is_mach_sm120 = _is_mach_sm120_mxfp8_kernel(down_kernel)
         if (
             type(up) is not MergedColumnParallelLinear
             or type(down) is not RowParallelLinear
@@ -237,7 +250,10 @@ def prepare_model(model, config) -> int:
             or down.bias is not None
             or tuple(up.weight.shape) != (shape[1] * 2, shape[0])
             or tuple(down.weight.shape) != shape
-            or type(linear_kernel(down)) is not FlashInferCutlassMxfp8LinearKernel
+            or (
+                type(down_kernel) is not FlashInferCutlassMxfp8LinearKernel
+                and not is_mach_sm120
+            )
             or down.weight.dtype != torch.float8_e4m3fn
             or down.weight_scale.dtype != torch.uint8
             or not up.weight.is_cuda
@@ -258,7 +274,12 @@ def prepare_model(model, config) -> int:
             _REGISTERED = True
         original = mlp.forward
 
-        def forward(this, x, _original=original):
+        def forward(
+            this,
+            x,
+            _original=original,
+            _is_mach_sm120=is_mach_sm120,
+        ):
             if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_cuda:
                 return _original(x)
             gate_up, _ = this.gate_up_proj(x)
@@ -272,6 +293,8 @@ def prepare_model(model, config) -> int:
                     if getattr(down, "_mach_2b_native", False)
                     else "mach-4b-native"
                     if getattr(down, "_mach_4b_native", False)
+                    else "mach-sm120-native"
+                    if _is_mach_sm120
                     else down.mxfp8_backend
                 ),
                 getattr(this, "_mxfp6_sm120_fused_swiglu_prepared", False),

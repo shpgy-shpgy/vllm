@@ -193,3 +193,38 @@ def test_vision_bias_gelu_quant_preserves_bf16_boundaries(rows, tanh):
             pixels.shape[1] // 3
         )
         assert torch.equal(normalized, lut[channels[None, :], pixels.long()])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="Requires SM120 MXFP8",
+)
+@pytest.mark.parametrize("rows", [1, 16, 129, 4096])
+@torch.inference_mode()
+def test_down_projection_mach_sm120_native_matches_gemm_from_float(rows):
+    """Mxfp8Sm120LinearKernel fused SwiGLU matches unfused gemm_from_float."""
+    dense_mxfp8 = pytest.importorskip("vllm_mach.mxfp6.dense_mxfp8")
+    mxfp8_rt = pytest.importorskip("mxfp6.mxfp8")
+    from flashinfer import mxfp8_quantize
+
+    from vllm.mach.mxfp6.swiglu_quant import _down_impl, _is_mach_sm120_mxfp8_kernel
+    from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearLayerConfig
+
+    mxfp8_rt.load_library()
+    kernel = dense_mxfp8.Mxfp8Sm120LinearKernel(
+        Mxfp8LinearLayerConfig(weight_shape=(1024, 3584))
+    )
+    assert _is_mach_sm120_mxfp8_kernel(kernel)
+
+    torch.manual_seed(7)
+    width = 7168
+    x = torch.randn((rows, width), dtype=torch.bfloat16, device="cuda")
+    w_fp8, w_sf_raw = mxfp8_quantize(
+        torch.randn((1024, width // 2), dtype=torch.bfloat16, device="cuda"),
+        is_sf_swizzled_layout=False,
+    )
+    w_sf = mxfp8_rt.pack_scales(w_sf_raw.view(1024, width // 64).contiguous())
+    producer = torch.compile(_producer, fullgraph=True)
+    actual = _down_impl(x, w_fp8, w_sf, "mach-sm120-native", False)
+    expected = torch.ops.mxfp8_sm120.gemm_from_float(producer(x), w_fp8, w_sf)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
