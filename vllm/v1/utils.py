@@ -297,6 +297,7 @@ class RustFrontendProcessManager:
         data_parallel_size: int,
         stats_update_address: str | None = None,
         grpc_sock: Any | None = None,
+        mm_device_do_normalize: bool | None = None,
     ):
         import os
         import subprocess
@@ -361,6 +362,8 @@ class RustFrontendProcessManager:
         # frontends.
         args_dict["engine_ready_timeout_secs"] = envs.VLLM_ENGINE_READY_TIMEOUT_S
         args_dict["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
+        if mm_device_do_normalize is not None:
+            args_dict["mm_device_do_normalize"] = bool(mm_device_do_normalize)
         args_json = json.dumps(args_dict, sort_keys=True)
         cmd.extend(["--args-json", args_json])
 

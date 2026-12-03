@@ -97,6 +97,9 @@ pub struct LoadModelBackendsOptions {
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities are unlimited.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+    /// When true, emit raw `uint8` encoder inputs when available so the engine
+    /// normalizes them on device.
+    pub mm_device_do_normalize: bool,
 }
 
 /// Shared backends loaded from a model id.

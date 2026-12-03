@@ -152,6 +152,10 @@ class Qwen3_5ProcessingInfo(Qwen3VLProcessingInfo):
             self.ctx.model_config.dtype == torch.bfloat16
             and mm_kwargs.get("return_tensors", "pt") == "pt"
         ):
+            mm_config = self.ctx.model_config.multimodal_config
+            if mm_config is not None and mm_config.mm_device_do_normalize:
+                return processor
+
             from vllm.transformers_utils.processors.qwen3_5 import (
                 get_bf16_image_processor,
             )

@@ -45,8 +45,14 @@ impl MultimodalModelInfo {
             );
         }
         let hashes = frames.iter().map(|frame| frame.hash.clone()).collect();
-        let items =
-            item::build_batched_items(&support.spec, preprocessed, hashes, uuids, model_dtype)?;
+        let items = item::build_batched_items(
+            &support.spec,
+            preprocessed,
+            hashes,
+            uuids,
+            model_dtype,
+            self.device_do_normalize,
+        )?;
 
         Ok(PreparedMedia {
             modality: Modality::Image,

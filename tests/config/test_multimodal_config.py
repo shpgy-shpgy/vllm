@@ -815,6 +815,38 @@ def test_merge_mm_processor_kwargs_normalize_and_ownership():
     assert config.mm_processor_kwargs == configured_before
 
 
+@pytest.mark.parametrize(
+    ("architecture", "requested", "expected"),
+    [
+        ("Qwen3_5ForConditionalGeneration", None, True),
+        ("Qwen3_5ForConditionalGeneration", False, False),
+        ("Qwen3VLForConditionalGeneration", True, True),
+        ("Gemma3ForConditionalGeneration", None, False),
+        ("Gemma3ForConditionalGeneration", True, False),
+    ],
+)
+def test_rust_frontend_mm_device_do_normalize_resolution(
+    monkeypatch,
+    architecture: str,
+    requested: bool | None,
+    expected: bool,
+):
+    from types import SimpleNamespace
+
+    from vllm import envs
+    from vllm.config.model import ModelConfig
+
+    monkeypatch.setattr(envs, "VLLM_USE_RUST_FRONTEND", True)
+    dummy = SimpleNamespace(
+        _model_info=SimpleNamespace(
+            architecture=architecture,
+            supports_mm_device_do_normalize=True,
+        )
+    )
+    resolved = ModelConfig._resolve_mm_device_do_normalize(dummy, requested)
+    assert resolved is expected
+
+
 def _validate_mm_processor_device(*, device: str, ec_role: ECRole | None) -> None:
     ec_config = (
         None

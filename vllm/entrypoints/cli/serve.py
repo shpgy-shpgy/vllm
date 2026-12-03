@@ -361,6 +361,7 @@ def run_multi_api_server(args: argparse.Namespace):
                 expected_engine_start_index = 0
                 expected_engine_count = parallel_config.data_parallel_size
             # Start rust front-end process.
+            mm_config = vllm_config.model_config.multimodal_config
             api_server_manager = RustFrontendProcessManager(
                 binary_path=rust_frontend_path,
                 sock=sock,
@@ -372,6 +373,11 @@ def run_multi_api_server(args: argparse.Namespace):
                 engine_count=expected_engine_count,
                 data_parallel_size=parallel_config.data_parallel_size,
                 stats_update_address=stats_update_address,
+                mm_device_do_normalize=(
+                    bool(mm_config.mm_device_do_normalize)
+                    if mm_config is not None
+                    else False
+                ),
             )
         else:
             # Start API server(s).

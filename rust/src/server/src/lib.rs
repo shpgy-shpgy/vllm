@@ -114,6 +114,7 @@ async fn build_state(config: &Config) -> Result<Arc<AppState>> {
                 .clone()
                 .unwrap_or_default(),
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
+            mm_device_do_normalize: config.mm_device_do_normalize,
         },
     )
     .await

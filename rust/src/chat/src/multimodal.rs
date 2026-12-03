@@ -65,6 +65,9 @@ pub struct MultimodalModelInfo {
     media_connector: Arc<MediaConnector>,
     /// Maximum number of input items allowed per prompt for each modality.
     limit_mm_per_prompt: MmLimitPerPrompt,
+    /// When true, emit raw `uint8` encoder inputs when available so the engine
+    /// normalizes them on device.
+    device_do_normalize: bool,
 }
 
 /// Per-modality item-count limits configured by `--limit-mm-per-prompt`.
@@ -487,7 +490,15 @@ impl MultimodalModelInfo {
             audio,
             media_connector,
             limit_mm_per_prompt,
+            device_do_normalize: false,
         }))
+    }
+
+    /// Emit raw `uint8` encoder inputs when the preprocessor produces them so
+    /// the engine can apply device-side pixel normalization.
+    pub fn with_device_do_normalize(mut self, enabled: bool) -> Self {
+        self.device_do_normalize = enabled;
+        self
     }
 
     /// Resolve the spec-backed vision lanes (image and video).

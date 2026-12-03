@@ -69,6 +69,7 @@ impl HfChatBackend {
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
             )?
+            .map(|info| info.with_device_do_normalize(options.mm_device_do_normalize))
         };
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
@@ -324,6 +325,7 @@ mod tests {
                 trust_request_chat_template: false,
                 default_chat_template_kwargs: HashMap::new(),
                 limit_mm_per_prompt: HashMap::new(),
+                mm_device_do_normalize: false,
                 skip_tokenizer_init: false,
             },
             test_tokenizer(),

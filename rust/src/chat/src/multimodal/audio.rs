@@ -48,6 +48,7 @@ impl MultimodalModelInfo {
             hashes,
             uuids,
             ModelDtype::Float32,
+            false,
         )?;
 
         Ok(PreparedMedia {
@@ -249,6 +250,7 @@ mod tests {
             vec!["<hash>".to_string()],
             vec![None],
             ModelDtype::Float32,
+            false,
         )
         .unwrap()
         .pop()

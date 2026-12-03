@@ -379,6 +379,9 @@ pub struct Config {
     /// Maximum number of input items allowed per prompt for each modality.
     /// Unspecified modalities are unlimited.
     pub limit_mm_per_prompt: MmLimitPerPrompt,
+    /// When true, emit raw `uint8` encoder inputs when available so the engine
+    /// normalizes them on device.
+    pub mm_device_do_normalize: bool,
     /// LoRA adapters loaded at startup, in order. Startup fails if any of
     /// them cannot be loaded.
     pub lora_modules: Vec<LoraModulePath>,

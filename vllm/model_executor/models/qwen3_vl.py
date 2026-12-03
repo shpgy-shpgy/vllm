@@ -872,13 +872,14 @@ class Qwen3_VisionTransformer(nn.Module):
         if x.dtype == torch.uint8 and hasattr(self, "_pixel_normalization_lut"):
             from vllm.mach.mxfp6.qwen35_08b_kernels import normalize_pixels
 
-            x = normalize_pixels(
+            hidden_states = normalize_pixels(
                 x.to(device=self.device, non_blocking=True),
                 self._pixel_normalization_lut,
             )
-        hidden_states = self.input_norm(
-            x.to(device=self.device, non_blocking=True), self.dtype
-        )
+        else:
+            hidden_states = self.input_norm(
+                x.to(device=self.device, non_blocking=True), self.dtype
+            )
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
@@ -2358,7 +2359,8 @@ class Qwen3VLForConditionalGeneration(
         )
         input_dtype = (
             torch.uint8
-            if hasattr(self.visual, "_pixel_normalization_lut")
+            if self.multimodal_config.mm_device_do_normalize
+            or hasattr(self.visual, "_pixel_normalization_lut")
             else self.visual.input_norm.input_dtype or dtype
         )
         if input_dtype == torch.uint8:

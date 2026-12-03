@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use half::{bf16, f16};
-use llm_multimodal::{ModelSpecificValue, PreprocessedEncoderInputs};
+use llm_multimodal::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs};
 use ndarray::ArrayD;
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::multimodal::MmKwargValue as ProtocolKwargValue;
@@ -32,6 +32,7 @@ pub(super) fn collect_tensors(
     preprocessed: PreprocessedEncoderInputs,
     primary_key: &str,
     float_dtype: ModelDtype,
+    device_do_normalize: bool,
 ) -> Result<HashMap<String, KwargValue>> {
     let PreprocessedEncoderInputs {
         encoder_input,
@@ -39,7 +40,11 @@ pub(super) fn collect_tensors(
         ..
     } = preprocessed;
 
-    let primary_value = KwargValue::from_f32_array(encoder_input.into_f32(), float_dtype)?;
+    let primary_value = if device_do_normalize {
+        KwargValue::from_encoder_input_device_norm(encoder_input, float_dtype)?
+    } else {
+        KwargValue::from_f32_array(encoder_input.into_f32(), float_dtype)?
+    };
 
     let mut tensors = HashMap::new();
     tensors.insert(primary_key.to_string(), primary_value);
@@ -84,6 +89,43 @@ impl KwargValue {
             )),
             ModelSpecificValue::Bool(value) => Self::Passthrough(Int(i64::from(value))),
         })
+    }
+
+    fn from_encoder_input_device_norm(
+        encoder_input: EncoderInput,
+        float_dtype: ModelDtype,
+    ) -> Result<Self> {
+        match encoder_input {
+            EncoderInput::U8 { patches, .. } => Self::from_u8_array(patches),
+            EncoderInput::Wire {
+                bytes,
+                dtype: EncoderDtype::Uint8,
+                shape,
+                ..
+            } => WireTensor::from_u8(shape, bytes)
+                .map(|wire| Self::Tensor { wire })
+                .map_err(Error::Multimodal),
+            other => Self::from_f32_array(other.into_f32(), float_dtype),
+        }
+    }
+
+    fn from_u8_array(array: ArrayD<u8>) -> Result<Self> {
+        let shape = array.shape().to_vec();
+        let data = if array.is_standard_layout() {
+            let len = array.len();
+            let (data, offset) = array.into_raw_vec_and_offset();
+            let start = offset.unwrap_or(0);
+            if start == 0 && data.len() == len {
+                data
+            } else {
+                data[start..start + len].to_vec()
+            }
+        } else {
+            array.into_iter().collect()
+        };
+        WireTensor::from_u8(shape, data)
+            .map(|wire| Self::Tensor { wire })
+            .map_err(Error::Multimodal)
     }
 
     fn from_f32_array(array: ArrayD<f32>, float_dtype: ModelDtype) -> Result<Self> {
@@ -307,7 +349,7 @@ mod tests {
             let shape = array.shape().to_vec();
             let preprocessed = PreprocessedEncoderInputs::new(array, vec![6], vec![(3, 2)]);
             let tensors =
-                collect_tensors(preprocessed, "pixel_values", ModelDtype::Float32).unwrap();
+                collect_tensors(preprocessed, "pixel_values", ModelDtype::Float32, false).unwrap();
 
             let ProtocolKwargValue::Tensor(tensor) =
                 ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
@@ -449,5 +491,78 @@ mod tests {
         assert_eq!(tensor.dtype.as_str(), "float16");
         assert_eq!(tensor.shape, vec![2]);
         assert_eq!(tensor.data.into_raw_view().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn collect_tensors_emits_uint8_when_device_do_normalize_enabled() {
+        let norm = llm_multimodal::PixelNorm {
+            scale: 1.0,
+            offset: [127.5; 3],
+            divisor: [127.5; 3],
+            channel_block: 1,
+        };
+        let standard = Array2::from_shape_vec((2, 3), vec![0_u8, 64, 128, 192, 224, 255]).unwrap();
+        let standard_with_offset =
+            Array2::from_shape_vec((3, 3), vec![1_u8, 2, 3, 0, 64, 128, 192, 224, 255])
+                .unwrap()
+                .slice_move(s![1.., ..]);
+        let strided = Array2::from_shape_vec((2, 3), vec![0_u8, 64, 128, 192, 224, 255])
+            .unwrap()
+            .reversed_axes();
+
+        for (name, array) in [
+            ("standard", standard),
+            ("standard_with_offset", standard_with_offset),
+            ("strided", strided),
+        ] {
+            let expected: Vec<u8> = array.iter().copied().collect();
+            let shape = array.shape().to_vec();
+            let preprocessed = PreprocessedEncoderInputs::new(
+                EncoderInput::bytes(array, norm),
+                vec![2],
+                vec![(2, 3)],
+            );
+            let tensors =
+                collect_tensors(preprocessed, "pixel_values", ModelDtype::BFloat16, true).unwrap();
+
+            let ProtocolKwargValue::Tensor(tensor) =
+                ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
+            else {
+                panic!("expected tensor for {name}");
+            };
+
+            assert_eq!(tensor.dtype, TensorDtype::U8, "{name} dtype");
+            assert_eq!(tensor.shape, shape, "{name} shape");
+            assert_eq!(
+                tensor.data.into_raw_view().unwrap(),
+                expected,
+                "{name} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_tensors_normalizes_u8_to_float_when_device_do_normalize_disabled() {
+        let norm = llm_multimodal::PixelNorm {
+            scale: 1.0,
+            offset: [127.5; 3],
+            divisor: [127.5; 3],
+            channel_block: 1,
+        };
+        let array = Array2::from_shape_vec((1, 3), vec![0_u8, 128, 255]).unwrap();
+        let preprocessed =
+            PreprocessedEncoderInputs::new(EncoderInput::bytes(array, norm), vec![1], vec![(1, 3)]);
+        let tensors =
+            collect_tensors(preprocessed, "pixel_values", ModelDtype::BFloat16, false).unwrap();
+
+        let ProtocolKwargValue::Tensor(tensor) =
+            ProtocolKwargValue::try_from(&tensors["pixel_values"]).unwrap()
+        else {
+            panic!("expected tensor");
+        };
+
+        assert_eq!(tensor.dtype, TensorDtype::Bf16);
+        assert_eq!(tensor.shape, vec![1, 3]);
+        assert_eq!(tensor.data.into_raw_view().unwrap().len(), 6);
     }
 }

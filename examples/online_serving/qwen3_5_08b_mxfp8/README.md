@@ -11,23 +11,36 @@ The launch script enables the opt-in LLM SwiGLU fusion:
 - **Scheduling & Encoder CUDA Graph**: `--max-num-batched-tokens 8192` (also default
   for 0.8B via `vllm/engine/arg_utils.py`), automatic prefill/decode CUDA graph capture
   sizes up to 8192, and `--compilation-config '{"cudagraph_mm_encoder": true, ...}'`.
-- **CPU uint8 + GPU LUT preprocessing**: `Qwen3_5DeviceImageProcessor` and
-  `normalize_pixels` (`vllm/transformers_utils/processors/qwen3_5.py`,
-  `vllm/mach/mxfp6/qwen35_08b.py`, `vllm/mach/mxfp6/qwen35_08b_kernels.py`),
-  auto-enabled for image-only profiles (`--limit-mm-per-prompt '{"image":2,"video":0}'`).
+- **CPU uint8 + GPU LUT preprocessing**: both Python frontend and Rust frontend
+  (`vllm-rs` with `mm_device_do_normalize=True`) send raw `uint8` image patches to
+  `normalize_pixels` (`vllm/mach/mxfp6/qwen35_08b.py`,
+  `vllm/mach/mxfp6/qwen35_08b_kernels.py`), avoiding CPU float32/bf16 conversion
+  and halving IPC/H2D bandwidth.
 - **Vision Encoder MXFP8**: 50 native SM120 vision MXFP8 linears in
   `vllm/mach/mxfp6/qwen35_08b.py` (`prepare_vision`).
 - **Kernel Fusion**:
     - LLM: fused SwiGLU + MXFP8 activation quantization across all 24 MLPs
     (`vllm/mach/mxfp6/swiglu_quant.py`, supporting both `FlashInferCutlassMxfp8LinearKernel`
     and `vllm_mach`'s `Mxfp8Sm120LinearKernel`).
-    - Vision encoder: in-place Q/K RoPE (`apply_rotary_emb_qkv_`) and fused
-    bias + GELU + MXFP8 activation quantization (`bias_gelu_quant`).
+    - Vision encoder: fused in-place QKV bias + NeoX Q/K RoPE (`qkv_bias_rope_`),
+    fused residual + bias + LayerNorm + MXFP8 quantization
+    (`residual_bias_layer_norm_quant` and `residual_bias_layer_norm_merge_quant`),
+    and fused bias + GELU + MXFP8 activation quantization (`bias_gelu_quant`).
 
 ## Usage
 
+Python 4-API frontend:
+
 ```bash
 CUDA_VISIBLE_DEVICES=4 PORT=8080 API_SERVER_COUNT=4 \
+  PYTHON_BIN=/path/to/venv/bin/python \
+  bash examples/online_serving/qwen3_5_08b_mxfp8/serve.sh
+```
+
+Rust frontend (`vllm-rs` with `uint8` GPU LUT):
+
+```bash
+CUDA_VISIBLE_DEVICES=4 PORT=8080 VLLM_USE_RUST_FRONTEND=1 \
   PYTHON_BIN=/path/to/venv/bin/python \
   bash examples/online_serving/qwen3_5_08b_mxfp8/serve.sh
 ```
@@ -57,8 +70,8 @@ Set `LLM_COMPRESSOR_ROOT` to a compatible llm-compressor checkout containing
 
 ## Verified Results on RTX 5090 (0.34.0_opt)
 
-The following results are reported by the source change `e30e7f8666`; they
-were not rerun as part of this migration.
+The following results are reported by the source changes `e30e7f8666` and
+`38b8ed63b0`; they were not rerun as part of this migration.
 
 Model: `/data1/deploy/qwen3.5_cls/Qwen3.5-0.8B-query-match-vl-3class-261015-v2-mxfp8-encoder-llm`
 Stack: `vllm 0.34.0`, `torch 2.14.0+cu130`, `triton 3.8.0`, `flashinfer 0.7.3`,
@@ -69,12 +82,18 @@ Stack: `vllm 0.34.0`, `torch 2.14.0+cu130`, `triton 3.8.0`, `flashinfer 0.7.3`,
   concurrency with a client limit of 64, not a rate-limited Poisson test. There
   was no target QPS; the source results did not record the actual request-send
   QPS or random seed. The QPS below is successful request throughput.
-    - Round 1: `212.73 QPS`, Mean TTFT `247.55 ms`, P99 TTFT `671.05 ms`, P99 E2E `745.63 ms`
-    - Round 2: `213.47 QPS`, Mean TTFT `246.16 ms`, P99 TTFT `621.60 ms`, P99 E2E `690.91 ms`
-    - Pooled (20,000/20,000 succeeded): **`213.10 QPS`**, Pooled P99 TTFT **`644.17 ms`**
-    (exceeds the v0.29.0 reference of `190.89 QPS` / `720.61 ms` P99 TTFT)
+    - Python 4-API baseline: **`213.10 QPS`**, Pooled P99 TTFT **`644.17 ms`**
+      (20,000/20,000 succeeded; R1 `212.73 QPS`, R2 `213.47 QPS`)
+    - Rust frontend baseline (BF16): **`215.37 QPS`**, Pooled P99 TTFT **`600.10 ms`**
+    - Rust frontend + `uint8` GPU LUT + auto Encoder CUDA Graph:
+      `213.77 QPS`, Pooled P99 TTFT **`562.69 ms`**
+    - Rust frontend + `uint8` GPU LUT + Vision Encoder fusion (`cudagraph_mm_encoder=true`):
+      **`223.52 QPS`** (R1 `224.52` / R2 `222.53`), Pooled P99 TTFT **`548.31 ms`**
+    - Rust frontend + `uint8` GPU LUT + Vision Encoder fusion (`cudagraph_mm_encoder=false`, no token-budget padding FLOPs):
+      **`226.94 QPS`** (R1 `227.88` / R2 `226.01`), Mean TTFT `230.9 ms`, Pooled P99 TTFT **`553.40 ms`** (R1 `529.88 ms`)
+      — **+18.9% QPS over v0.29.0 (`190.89 QPS`) and 3.09x over unoptimized (`73.39 QPS`)**
     - `mean_prompt_tokens = 1636.9393`, `completion_tokens = 2` (100% of requests)
 - **Validation Accuracy** (`K12_mm_valid/validation.jsonl`, 3,386 samples):
-    - Three-class: `2644 / 3202` (`82.57%`)
-    - Binary: `2936 / 3386` (`86.71%`)
+    - Three-class: `2634 / 3202` (`82.26%`)
+    - Binary: `2928 / 3386` (`86.47%`)
     - Invalid outputs: `0`

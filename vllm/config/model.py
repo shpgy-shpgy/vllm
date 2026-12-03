@@ -1107,15 +1107,32 @@ class ModelConfig:
             )
         return self
 
+    _RUST_FRONTEND_MM_DEVICE_NORMALIZE_ARCHS = frozenset(
+        {
+            "Qwen2VLForConditionalGeneration",
+            "Qwen2_5_VLForConditionalGeneration",
+            "Qwen3VLForConditionalGeneration",
+            "Qwen3VLMoeForConditionalGeneration",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForConditionalGeneration",
+        }
+    )
+
     def _resolve_mm_device_do_normalize(
         self, mm_device_do_normalize: bool | None
     ) -> bool:
+        rust_supports_device_norm = (
+            not envs.VLLM_USE_RUST_FRONTEND
+            or self._model_info.architecture
+            in ModelConfig._RUST_FRONTEND_MM_DEVICE_NORMALIZE_ARCHS
+        )
         if mm_device_do_normalize is None:
-            if envs.VLLM_USE_RUST_FRONTEND:
+            if not rust_supports_device_norm:
                 logger.debug(
                     "VLLM_USE_RUST_FRONTEND is set. "
-                    "Rust frontend does not currently support mm_device_do_normalize, "
-                    "forcing mm_device_do_normalize = False."
+                    "Rust frontend does not currently support mm_device_do_normalize "
+                    "for %s, forcing mm_device_do_normalize = False.",
+                    self._model_info.architecture,
                 )
                 mm_device_do_normalize = False
             else:
@@ -1127,11 +1144,12 @@ class ModelConfig:
                     "enabled" if mm_device_do_normalize else "disabled",
                 )
         else:
-            if mm_device_do_normalize and envs.VLLM_USE_RUST_FRONTEND:
+            if mm_device_do_normalize and not rust_supports_device_norm:
                 logger.warning(
                     "VLLM_USE_RUST_FRONTEND is set. "
-                    "Rust frontend does not currently support mm_device_do_normalize, "
-                    "forcing mm_device_do_normalize = False."
+                    "Rust frontend does not currently support mm_device_do_normalize "
+                    "for %s, forcing mm_device_do_normalize = False.",
+                    self._model_info.architecture,
                 )
                 mm_device_do_normalize = False
 

@@ -228,3 +228,76 @@ def test_down_projection_mach_sm120_native_matches_gemm_from_float(rows):
     actual = _down_impl(x, w_fp8, w_sf, "mach-sm120-native", False)
     expected = torch.ops.mxfp8_sm120.gemm_from_float(producer(x), w_fp8, w_sf)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="Requires SM120 MXFP8",
+)
+@pytest.mark.parametrize("rows", [4, 132])
+@torch.inference_mode()
+def test_vision_fused_residual_layernorm_and_qkv_rope(rows):
+    """Fused residual+bias+LN+quant, merge+quant, and QKV bias+RoPE match reference."""
+    from flashinfer import mxfp8_quantize
+
+    from vllm.mach.mxfp6.qwen35_08b_kernels import (
+        qkv_bias_rope_,
+        residual_bias_layer_norm_merge_quant,
+        residual_bias_layer_norm_quant,
+    )
+    from vllm.vllm_flash_attn.layers.rotary import apply_rotary_emb_qkv_
+
+    torch.manual_seed(11)
+    width, num_heads, head_dim = 768, 12, 64
+    res = torch.randn((rows, 1, width), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((rows, 1, width), device="cuda", dtype=torch.bfloat16)
+    pb = torch.randn((width,), device="cuda", dtype=torch.bfloat16)
+    ln = torch.nn.LayerNorm(width, eps=1e-6, device="cuda", dtype=torch.bfloat16)
+    torch.nn.init.normal_(ln.weight, 1.0, 0.2)
+    torch.nn.init.normal_(ln.bias, 0.0, 0.2)
+
+    def _used_sf_offsets(m: int, k: int) -> torch.Tensor:
+        row = torch.arange(m, device="cuda")[:, None]
+        group = torch.arange(k // 32, device="cuda")[None, :]
+        return (
+            ((row // 128 * ((k // 32 + 3) // 4) + group // 4) * 32 + row % 32) * 4
+            + row % 128 // 32
+        ) * 4 + group % 4
+
+    offsets = _used_sf_offsets(rows, width)
+    for bias in (None, pb):
+        ref_res = res + (x + bias if bias is not None else x)
+        ref_ln = ln(ref_res)
+        _, ref_sf = mxfp8_quantize(
+            ref_ln.reshape(-1, width).contiguous(), is_sf_swizzled_layout=True
+        )
+        got_res = res.clone()
+        got_q, got_sf, got_shape = residual_bias_layer_norm_quant(
+            got_res, x, bias, ln.weight, ln.bias, ln.eps
+        )
+        assert got_shape == (rows, 1, width)
+        assert got_q.shape == (rows, width)
+        assert torch.equal(got_res, ref_res)
+        assert torch.equal(got_sf.flatten()[offsets], ref_sf.flatten()[offsets])
+
+    ref_merged = ln(res + (x + pb)).view(-1, width * 4).contiguous()
+    _, ref_msf = mxfp8_quantize(ref_merged, is_sf_swizzled_layout=True)
+    got_mq, got_msf, got_mshape = residual_bias_layer_norm_merge_quant(
+        res, x, pb, ln.weight, ln.bias, ln.eps
+    )
+    moffsets = _used_sf_offsets(rows // 4, width * 4)
+    assert got_mshape == (rows // 4, width * 4)
+    assert got_mq.shape == (rows // 4, width * 4)
+    assert torch.equal(got_msf.flatten()[moffsets], ref_msf.flatten()[moffsets])
+
+    qkv = torch.randn((rows, 3 * width), device="cuda", dtype=torch.bfloat16)
+    qkv_bias = torch.randn((3 * width,), device="cuda", dtype=torch.bfloat16)
+    angles = torch.randn((rows, head_dim // 2), device="cuda", dtype=torch.float32)
+    cos = torch.cos(angles).to(torch.bfloat16)
+    sin = torch.sin(angles).to(torch.bfloat16)
+
+    ref_qkv = (qkv + qkv_bias).view(1, rows, 3, num_heads, head_dim)
+    apply_rotary_emb_qkv_(ref_qkv, cos, sin, interleaved=False)
+    got_qkv = qkv.clone()
+    qkv_bias_rope_(got_qkv, qkv_bias, cos, sin, num_heads, head_dim)
+    assert torch.equal(got_qkv, ref_qkv.view(rows, 3 * width))

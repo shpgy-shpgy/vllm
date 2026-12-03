@@ -82,6 +82,7 @@ impl MultimodalModelInfo {
                 clip.hash.clone(),
                 uuid,
                 model_dtype,
+                self.device_do_normalize,
             )?);
         }
 
@@ -150,8 +151,14 @@ fn build_video_item(
     hash: String,
     uuid: Option<String>,
     model_dtype: ModelDtype,
+    device_do_normalize: bool,
 ) -> Result<PreparedItem> {
-    let tensors = tensor::collect_tensors(preprocessed, support.spec.primary_key(), model_dtype)?;
+    let tensors = tensor::collect_tensors(
+        preprocessed,
+        support.spec.primary_key(),
+        model_dtype,
+        device_do_normalize,
+    )?;
 
     let mut data = MmKwargsItem::new();
     for (key, tensor) in tensors {
@@ -319,6 +326,7 @@ mod tests {
             "<hash>".to_string(),
             None,
             ModelDtype::Float32,
+            false,
         )
         .unwrap();
 

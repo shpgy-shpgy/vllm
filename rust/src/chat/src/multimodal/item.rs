@@ -21,6 +21,7 @@ pub(super) fn build_batched_items(
     hashes: Vec<String>,
     uuids: Vec<Option<String>>,
     float_dtype: ModelDtype,
+    device_do_normalize: bool,
 ) -> Result<Vec<PreparedItem>> {
     let len = hashes.len();
     if uuids.len() != len {
@@ -29,7 +30,12 @@ pub(super) fn build_batched_items(
             uuids.len()
         );
     }
-    let tensors = tensor::collect_tensors(preprocessed, spec.primary_key(), float_dtype)?;
+    let tensors = tensor::collect_tensors(
+        preprocessed,
+        spec.primary_key(),
+        float_dtype,
+        device_do_normalize,
+    )?;
 
     let mut items = Vec::with_capacity(len);
     for (index, (hash, uuid)) in izip!(hashes, uuids).enumerate() {
