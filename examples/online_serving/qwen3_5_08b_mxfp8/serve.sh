@@ -48,7 +48,7 @@ exec "$PYTHON_BIN" \
   --served-model-name \
   qwen3.5-fp8 \
   --max-num-seqs \
-  84 \
+  "${MAX_NUM_SEQS:-160}" \
   --gpu-memory-utilization \
   0.8 \
   --attention-backend \
@@ -65,7 +65,7 @@ exec "$PYTHON_BIN" \
   --disable-uvicorn-access-log \
   --enable-prefix-caching \
   --max-num-batched-tokens \
-  8192 \
+  "${MAX_NUM_BATCHED_TOKENS:-16384}" \
   --compilation-config \
   "{\"cudagraph_mm_encoder\": ${CUDAGRAPH_MM_ENCODER}}" \
   --limit-mm-per-prompt \
@@ -73,6 +73,6 @@ exec "$PYTHON_BIN" \
   --mm-encoder-attn-backend \
   FLASH_ATTN \
   --long-prefill-token-threshold \
-  "${LONG_PREFILL_TOKEN_THRESHOLD:-1024}" \
+  "${LONG_PREFILL_TOKEN_THRESHOLD:-0}" \
   "${EXTRA_ARGS[@]}" \
   "$@"

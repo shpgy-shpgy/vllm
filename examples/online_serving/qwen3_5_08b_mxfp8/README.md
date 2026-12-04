@@ -8,9 +8,10 @@ are integrated directly into vLLM core—no monkey-patch entry points are needed
 The launch script enables the opt-in LLM SwiGLU fusion:
 
 - **Multi-process Python API parallelism**: `--api-server-count 4` in `serve.sh`.
-- **Scheduling & Encoder CUDA Graph**: `--max-num-batched-tokens 8192` (also default
-  for 0.8B via `vllm/engine/arg_utils.py`), automatic prefill/decode CUDA graph capture
-  sizes up to 8192, and `--compilation-config '{"cudagraph_mm_encoder": true, ...}'`.
+- **Scheduling & CUDA Graph**: `--max-num-batched-tokens 16384`, `--max-num-seqs 160`,
+  `--long-prefill-token-threshold 0`, automatic 64-size prefill/decode CUDA graph
+  capture up to 16384, and `cudagraph_mm_encoder: false` (avoids token-budget padding
+  FLOPs on power-limited SM120 GPUs).
 - **CPU uint8 + GPU LUT preprocessing**: both Python frontend and Rust frontend
   (`vllm-rs` with `mm_device_do_normalize=True`) send raw `uint8` image patches to
   `normalize_pixels` (`vllm/mach/mxfp6/qwen35_08b.py`,
@@ -19,9 +20,16 @@ The launch script enables the opt-in LLM SwiGLU fusion:
 - **Vision Encoder MXFP8**: 50 native SM120 vision MXFP8 linears in
   `vllm/mach/mxfp6/qwen35_08b.py` (`prepare_vision`).
 - **Kernel Fusion**:
-    - LLM: fused SwiGLU + MXFP8 activation quantization across all 24 MLPs
-    (`vllm/mach/mxfp6/swiglu_quant.py`, supporting both `FlashInferCutlassMxfp8LinearKernel`
-    and `vllm_mach`'s `Mxfp8Sm120LinearKernel`).
+    - LLM GDN prefill: fused width-4 `causal_conv1d + SiLU + split + L2-norm + gating`
+    (`fused_causal_conv1d_post_conv_prep` in
+    `vllm/third_party/flash_linear_attention/ops/fused_gdn_prefill_post_conv.py`),
+    eliminating the intermediate `[L, 6144]` conv buffer DRAM round-trip across all 18
+    GDN layers.
+    - LLM norms/gates + MXFP8 quantization (`vllm/mach/mxfp6/qwen35_08b.py`
+    `prepare_llm` and `vllm/mach/mxfp6/swiglu_quant.py`): fused GDN gated RMSNorm +
+    MXFP8 quant (18 layers), fused FullAttn sigmoid gate + MXFP8 quant (6 layers),
+    fused residual add + GemmaRMSNorm + MXFP8 quant (24 post-attention + 6 FullAttn
+    input norms), and fused SwiGLU + MXFP8 quant (24 MLPs).
     - Vision encoder: fused in-place QKV bias + NeoX Q/K RoPE (`qkv_bias_rope_`),
     fused residual + bias + LayerNorm + MXFP8 quantization
     (`residual_bias_layer_norm_quant` and `residual_bias_layer_norm_merge_quant`),
@@ -89,11 +97,19 @@ Stack: `vllm 0.34.0`, `torch 2.14.0+cu130`, `triton 3.8.0`, `flashinfer 0.7.3`,
       `213.77 QPS`, Pooled P99 TTFT **`562.69 ms`**
     - Rust frontend + `uint8` GPU LUT + Vision Encoder fusion (`cudagraph_mm_encoder=true`):
       **`223.52 QPS`** (R1 `224.52` / R2 `222.53`), Pooled P99 TTFT **`548.31 ms`**
-    - Rust frontend + `uint8` GPU LUT + Vision Encoder fusion (`cudagraph_mm_encoder=false`, no token-budget padding FLOPs):
-      **`226.94 QPS`** (R1 `227.88` / R2 `226.01`), Mean TTFT `230.9 ms`, Pooled P99 TTFT **`553.40 ms`** (R1 `529.88 ms`)
-      — **+18.9% QPS over v0.29.0 (`190.89 QPS`) and 3.09x over unoptimized (`73.39 QPS`)**
-    - `mean_prompt_tokens = 1636.9393`, `completion_tokens = 2` (100% of requests)
-- **Validation Accuracy** (`K12_mm_valid/validation.jsonl`, 3,386 samples):
-    - Three-class: `2634 / 3202` (`82.26%`)
-    - Binary: `2928 / 3386` (`86.47%`)
+    - Rust frontend + `uint8` GPU LUT + Vision Encoder fusion (`cudagraph_mm_encoder=false`, 8k batch):
+      **`226.94 QPS`** (R1 `227.88` / R2 `226.01`), Mean TTFT `230.9 ms`, Pooled P99 TTFT **`553.40 ms`**
+    - Plus GDN `causal_conv1d+post_conv` fusion + LLM norm/gate MXFP8 fusion (`16k` batch, `C=64`):
+      **`233.88 QPS`** (R1 `234.66` / R2 `233.10`), Mean TTFT **`208.19 ms`**, Pooled P99 TTFT **`531.48 ms`**
+    - Same build at `C=96` (`2 × 10,000`):
+      **`236.21 QPS`** (R1 `237.37` / R2 `235.07`), Mean TTFT **`319.78 ms`**, Pooled P99 TTFT **`667.54 ms`**
+      — **+24.6% QPS over v0.29.0 (`189.52 QPS`) and 3.22x over unoptimized (`73.39 QPS`)**
+    - Pre-resized input reproduction (`2 × 10,000` at `C=64`, plus `1 × 10,000` at `C=128`):
+        - `fixed` (613×300 stretch, `C=64`): **`310.84 QPS`**, P99 TTFT **`189.24 ms`** (3-class `81.36%`, binary `85.32%`)
+        - `fit` (613×300 shrink-only, `C=64`): **`368.89 QPS`**, P99 TTFT **`190.64 ms`** (`C=128`: **`451.06 QPS`**, P99 `296.94 ms`; 3-class `81.92%`, binary `85.82%`)
+        - `fit_p75` (670×347 shrink-only, `C=64`): **`350.26 QPS`**, P99 TTFT **`191.68 ms`** (`C=128`: **`418.47 QPS`**, P99 `311.97 ms`; 3-class `82.39%`, binary `86.36%`)
+    - `mean_prompt_tokens = 1636.94` (original), `completion_tokens = 2` (100% of requests)
+- **Validation Accuracy** (`K12_mm_valid/validation.jsonl`, 3,386 samples, original images):
+    - Three-class: `2646 / 3202` (**`82.64%`**)
+    - Binary: `2938 / 3386` (**`86.77%`**)
     - Invalid outputs: `0`

@@ -369,3 +369,366 @@ def prepare_normalization(model, config):
         normalization_lut(processor).to(model.device),
         persistent=False,
     )
+
+
+_LLM_OPS_REGISTERED = False
+
+
+def _is_eligible_mxfp8_linear(linear, expected_shape: tuple[int, int]) -> bool:
+    from .native import _kernel as linear_kernel
+    from .swiglu_quant import _is_mach_sm120_mxfp8_kernel
+
+    kernel = linear_kernel(linear)
+    return (
+        getattr(linear, "tp_size", None) == 1
+        and getattr(linear, "bias", None) is None
+        and hasattr(linear, "weight")
+        and hasattr(linear, "weight_scale")
+        and tuple(linear.weight.shape) == expected_shape
+        and _is_mach_sm120_mxfp8_kernel(kernel)
+        and linear.weight.dtype == torch.float8_e4m3fn
+        and linear.weight_scale.dtype == torch.uint8
+        and linear.weight.is_cuda
+        and linear.weight.is_contiguous()
+        and linear.weight_scale.device == linear.weight.device
+        and linear.weight_scale.is_contiguous()
+    )
+
+
+def _gdn_norm_quant_out_impl(
+    core: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    from vllm_mach.mxfp6.dense_mxfp8 import _packed_gemm
+
+    from vllm.mach.mxfp6.qwen35_08b_kernels import gdn_gated_rms_norm_quant
+
+    if core.shape[0] == 0:
+        return core.new_empty((0, weight.shape[0]))
+    q, sf = gdn_gated_rms_norm_quant(core, z, norm_weight, eps)
+    return _packed_gemm(q, weight, sf, weight_scale)
+
+
+def _gdn_norm_quant_out_fake(
+    core: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    return core.new_empty((core.shape[0], weight.shape[0]))
+
+
+def _add_norm_quant_proj_impl(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm_mach.mxfp6.dense_mxfp8 import _packed_gemm
+
+    from vllm.mach.mxfp6.qwen35_08b_kernels import add_gemma_rmsnorm_quant
+
+    if x.shape[0] == 0:
+        return x.new_empty((0, weight.shape[0])), torch.empty_like(residual)
+    q, sf, residual_out = add_gemma_rmsnorm_quant(x, residual, gamma, eps)
+    return _packed_gemm(q, weight, sf, weight_scale), residual_out
+
+
+def _add_norm_quant_proj_fake(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    gamma: torch.Tensor,
+    eps: float,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty((x.shape[0], weight.shape[0])), torch.empty_like(residual)
+
+
+def _sigmoid_gate_quant_out_impl(
+    attn_output: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    from vllm_mach.mxfp6.dense_mxfp8 import _packed_gemm
+
+    from vllm.mach.mxfp6.qwen35_08b_kernels import sigmoid_gate_quant
+
+    if attn_output.shape[0] == 0:
+        return attn_output.new_empty((0, weight.shape[0]))
+    q, sf = sigmoid_gate_quant(attn_output, gate)
+    return _packed_gemm(q, weight, sf, weight_scale)
+
+
+def _sigmoid_gate_quant_out_fake(
+    attn_output: torch.Tensor,
+    gate: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> torch.Tensor:
+    return attn_output.new_empty((attn_output.shape[0], weight.shape[0]))
+
+
+def _register_llm_ops() -> None:
+    global _LLM_OPS_REGISTERED
+    if _LLM_OPS_REGISTERED:
+        return
+    from vllm.utils.torch_utils import direct_register_custom_op
+
+    direct_register_custom_op(
+        op_name="mach_qwen35_08b_gdn_norm_quant_out",
+        op_func=_gdn_norm_quant_out_impl,
+        mutates_args=[],
+        fake_impl=_gdn_norm_quant_out_fake,
+    )
+    direct_register_custom_op(
+        op_name="mach_qwen35_08b_add_norm_quant_proj",
+        op_func=_add_norm_quant_proj_impl,
+        mutates_args=[],
+        fake_impl=_add_norm_quant_proj_fake,
+    )
+    direct_register_custom_op(
+        op_name="mach_qwen35_08b_sigmoid_gate_quant_out",
+        op_func=_sigmoid_gate_quant_out_impl,
+        mutates_args=[],
+        fake_impl=_sigmoid_gate_quant_out_fake,
+    )
+    _LLM_OPS_REGISTERED = True
+
+
+def prepare_llm(model, config) -> int:
+    """Fuse Qwen3.5-0.8B LLM norms/gates with MXFP8 quantization on SM120."""
+    mc = config.model_config
+    if (
+        mc is None
+        or not getattr(mc, "mach_qwen35_08b", False)
+        or config.lora_config is not None
+        or config.speculative_config is not None
+        or config.parallel_config.tensor_parallel_size != 1
+        or mc.dtype != torch.bfloat16
+    ):
+        return 0
+    hf = mc.hf_text_config
+    if (
+        getattr(hf, "model_type", None) != "qwen3_5_text"
+        or getattr(hf, "hidden_size", None) != 1024
+        or getattr(hf, "intermediate_size", None) != 3584
+    ):
+        return 0
+
+    from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5DecoderLayer
+    from vllm.model_executor.models.qwen3_next import Qwen3NextAttention
+
+    _register_llm_ops()
+    gdn_count = 0
+    attn_count = 0
+    layer_count = 0
+
+    for mod in model.modules():
+        if (
+            type(mod) is QwenGatedDeltaNetAttention
+            and not getattr(mod, "_mach_08b_gdn_out", False)
+            and mod.tp_size == 1
+            and mod.num_v_heads == 16
+            and mod.head_v_dim == 128
+            and mod.norm.bias is None
+            and mod.norm.norm_before_gate
+            and mod.norm.activation in ("silu", "swish")
+            and tuple(mod.norm.weight.shape) == (128,)
+            and _is_eligible_mxfp8_linear(mod.out_proj, (1024, 2048))
+        ):
+            orig_out = mod._output_projection
+
+            def _gdn_out_proj(
+                this,
+                core_attn_out: torch.Tensor,
+                z: torch.Tensor,
+                _orig=orig_out,
+            ) -> torch.Tensor:
+                if (
+                    core_attn_out.ndim != 3
+                    or z.ndim != 3
+                    or core_attn_out.dtype != torch.bfloat16
+                    or z.dtype != torch.bfloat16
+                    or not core_attn_out.is_cuda
+                ):
+                    return _orig(core_attn_out, z)
+                return torch.ops.vllm.mach_qwen35_08b_gdn_norm_quant_out(
+                    core_attn_out,
+                    z,
+                    this.norm.weight,
+                    this.norm.eps,
+                    this.out_proj.weight,
+                    this.out_proj.weight_scale,
+                )
+
+            mod._output_projection = types.MethodType(  # type: ignore[method-assign]
+                _gdn_out_proj, mod
+            )
+            mod._mach_08b_gdn_out = True
+            gdn_count += 1
+
+        elif (
+            type(mod) is Qwen3NextAttention
+            and not getattr(mod, "_mach_08b_attn", False)
+            and mod.attn_output_gate
+            and _is_eligible_mxfp8_linear(mod.o_proj, (1024, 2048))
+        ):
+
+            def _forward_from_qkv(
+                this, qkv: torch.Tensor, positions: torch.Tensor
+            ) -> torch.Tensor:
+                q, k, v, gate = this._project_qkv_gate(qkv, positions)
+                attn_output = this.attn(q, k, v)
+                if (
+                    gate is not None
+                    and attn_output.ndim == 2
+                    and gate.ndim == 2
+                    and attn_output.shape == gate.shape
+                    and attn_output.dtype == torch.bfloat16
+                    and gate.dtype == torch.bfloat16
+                    and attn_output.is_cuda
+                ):
+                    return torch.ops.vllm.mach_qwen35_08b_sigmoid_gate_quant_out(
+                        attn_output,
+                        gate,
+                        this.o_proj.weight,
+                        this.o_proj.weight_scale,
+                    )
+                if gate is not None:
+                    attn_output = attn_output * torch.sigmoid(gate)
+                output, _ = this.o_proj(attn_output)
+                return output
+
+            def _attn_forward(
+                this, positions: torch.Tensor, hidden_states: torch.Tensor
+            ) -> torch.Tensor:
+                qkv, _ = this.qkv_proj(hidden_states)
+                return this._mach_08b_forward_from_qkv(qkv, positions)
+
+            mod._mach_08b_forward_from_qkv = types.MethodType(_forward_from_qkv, mod)
+            mod.forward = types.MethodType(  # type: ignore[method-assign]
+                _attn_forward, mod
+            )
+            mod._mach_08b_attn = True
+            attn_count += 1
+
+    for layer in model.modules():
+        if (
+            type(layer) is not Qwen3_5DecoderLayer
+            or getattr(layer, "_mach_norm_quant", False)
+            or getattr(layer, "_mach_08b_layer", False)
+            or layer.layer_scale
+            or layer.use_attn_reduce_scatter_for_moe
+            or layer.use_fused_ar_gemma_norm
+            or not getattr(layer.mlp, "_mach_swiglu_quant", False)
+            or type(layer.post_attention_layernorm) is not GemmaRMSNorm
+            or not _is_eligible_mxfp8_linear(layer.mlp.gate_up_proj, (7168, 1024))
+            or not _is_eligible_mxfp8_linear(layer.mlp.down_proj, (1024, 3584))
+        ):
+            continue
+        layer.post_attention_layernorm._mach_gamma = (
+            layer.post_attention_layernorm.weight.detach().float().add(1).contiguous()
+        )
+        fuse_input_qkv = (
+            layer.layer_type == "full_attention"
+            and type(layer.input_layernorm) is GemmaRMSNorm
+            and getattr(layer.self_attn, "_mach_08b_attn", False)
+            and _is_eligible_mxfp8_linear(layer.self_attn.qkv_proj, (5120, 1024))
+        )
+        if fuse_input_qkv:
+            layer.input_layernorm._mach_gamma = (
+                layer.input_layernorm.weight.detach().float().add(1).contiguous()
+            )
+        original = layer.forward
+
+        def _layer_forward(
+            this,
+            hidden_states,
+            residual,
+            positions=None,
+            _original=original,
+            _fuse_input_qkv=fuse_input_qkv,
+            **kwargs,
+        ):
+            if (
+                hidden_states.ndim != 2
+                or hidden_states.dtype != torch.bfloat16
+                or not hidden_states.is_cuda
+            ):
+                return _original(hidden_states, residual, positions, **kwargs)
+            if _fuse_input_qkv and residual is not None:
+                in_norm = this.input_layernorm
+                qkv_proj = this.self_attn.qkv_proj
+                qkv, residual = torch.ops.vllm.mach_qwen35_08b_add_norm_quant_proj(
+                    hidden_states,
+                    residual,
+                    in_norm._mach_gamma,
+                    in_norm.variance_epsilon,
+                    qkv_proj.weight,
+                    qkv_proj.weight_scale,
+                )
+                hidden_states = this.self_attn._mach_08b_forward_from_qkv(
+                    qkv, positions
+                )
+            else:
+                if residual is None:
+                    residual = hidden_states
+                    hidden_states = this.input_layernorm(hidden_states)
+                else:
+                    hidden_states, residual = this.input_layernorm(
+                        hidden_states, residual
+                    )
+                if this.layer_type == "linear_attention":
+                    hidden_states = this.linear_attn(hidden_states=hidden_states)
+                else:
+                    hidden_states = this.self_attn(
+                        hidden_states=hidden_states, positions=positions
+                    )
+            post_norm = this.post_attention_layernorm
+            up, down = this.mlp.gate_up_proj, this.mlp.down_proj
+            gate_up, residual = torch.ops.vllm.mach_qwen35_08b_add_norm_quant_proj(
+                hidden_states,
+                residual,
+                post_norm._mach_gamma,
+                post_norm.variance_epsilon,
+                up.weight,
+                up.weight_scale,
+            )
+            hidden_states = torch.ops.vllm.mach_mxfp8_swiglu_down(
+                gate_up,
+                down.weight,
+                down.weight_scale,
+                "mach-sm120-native",
+                False,
+            )
+            return hidden_states, residual
+
+        layer.forward = types.MethodType(  # type: ignore[method-assign]
+            _layer_forward, layer
+        )
+        layer._mach_08b_layer = True
+        layer_count += 1
+
+    if gdn_count or attn_count or layer_count:
+        logger.info(
+            "Qwen3.5-0.8B LLM fusion: %d GDN norm+quant, %d FullAttn gate+quant, "
+            "%d decoder add+norm+quant layers",
+            gdn_count,
+            attn_count,
+            layer_count,
+        )
+    return gdn_count + attn_count + layer_count

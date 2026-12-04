@@ -77,6 +77,7 @@ from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
 )
 from vllm.third_party.flash_linear_attention.ops import (
+    fused_causal_conv1d_post_conv_prep,
     fused_post_conv_prep,
     fused_recurrent_gated_delta_rule_packed_decode,
     fused_sigmoid_gating_delta_rule_update,
@@ -2145,7 +2146,48 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
-        if attn_metadata.num_prefills > 0:
+        # Split mixed non-spec-decode+prefill to process independently
+        split_non_spec = (
+            spec_sequence_masks is None
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes > 0
+        )
+        num_decode_tokens = attn_metadata.num_decode_tokens
+
+        nums_dict = attn_metadata.nums_dict
+        conv_meta = nums_dict.get(8) if nums_dict is not None else None
+        use_fused_conv_post = (
+            attn_metadata.num_prefills > 0
+            and mixed_qkv_non_spec is not None
+            and conv_weights.size(1) == 4
+            and conv_weights.stride(1) == 1
+            and self.activation in (True, "silu", "swish", None)
+            and conv_meta is not None
+            and conv_meta.get("batch_ptr") is not None
+            and conv_meta.get("token_chunk_offset_ptr") is not None
+            and non_spec_query_start_loc is not None
+            and non_spec_state_indices_tensor is not None
+            and has_initial_state is not None
+            and (not split_non_spec or num_decode_tokens == attn_metadata.num_decodes)
+        )
+
+        if use_fused_conv_post:
+            assert mixed_qkv_non_spec is not None
+            if split_non_spec:
+                decode_in = mixed_qkv_non_spec[:num_decode_tokens]
+                mixed_qkv_non_spec = causal_conv1d_update(
+                    decode_in,
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=non_spec_state_indices_tensor[  # type: ignore[index]
+                        : attn_metadata.num_decodes
+                    ],
+                    validate_data=True,
+                    out=torch.empty_like(decode_in),
+                )
+        elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
@@ -2179,15 +2221,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
-        # Split mixed non-spec-decode+prefill to process independently
-        split_non_spec = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-        )
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
         if attn_metadata.num_prefills > 0:
+            assert conv_input_non_spec is not None
             assert mixed_qkv_non_spec is not None, (
                 "mixed_qkv_non_spec must be provided for prefill path"
             )
@@ -2198,15 +2233,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 a_non_spec = a
                 b_non_spec = b
 
-            if split_non_spec:
-                conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
-                a_prefill = a_non_spec[num_decode_tokens:]
-                b_prefill = b_non_spec[num_decode_tokens:]
-            else:
-                conv_output_prefill = mixed_qkv_non_spec
-                a_prefill = a_non_spec
-                b_prefill = b_non_spec
-
+            prefill_len = (
+                conv_input_non_spec.shape[0] - num_decode_tokens
+                if split_non_spec
+                else conv_input_non_spec.shape[0]
+            )
             prefill_scratch = (
                 attn_metadata.prefill_scratch
                 if self.gdn_prefill_backend == "flashinfer"
@@ -2216,28 +2247,74 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             scratch_buffers = None
             if prefill_scratch is not None:
                 scratch_key = (
-                    conv_output_prefill.shape[0],
+                    prefill_len,
                     self.num_k_heads // self.tp_size,
                     self.A_log.shape[0],
                     self.head_k_dim,
                     self.head_v_dim,
-                    conv_output_prefill.dtype,
-                    conv_output_prefill.device,
+                    conv_input_non_spec.dtype,
+                    conv_input_non_spec.device,
                 )
                 scratch_buffers = prefill_scratch.get(scratch_key)
-            prepared = fused_post_conv_prep(
-                conv_output=conv_output_prefill,
-                a=a_prefill,
-                b=b_prefill,
-                A_log=self.A_log,
-                dt_bias=self.dt_bias,
-                num_k_heads=self.num_k_heads // self.tp_size,
-                head_k_dim=self.head_k_dim,
-                head_v_dim=self.head_v_dim,
-                apply_l2norm=True,
-                output_g_exp=self.gdn_prefill_backend == "flashinfer",
-                _output_buffers=scratch_buffers,
-            )
+            if use_fused_conv_post:
+                assert conv_meta is not None
+                assert non_spec_query_start_loc is not None
+                assert non_spec_state_indices_tensor is not None
+                assert has_initial_state is not None
+                chunk_skip = attn_metadata.num_decodes if split_non_spec else 0
+                tok_skip = num_decode_tokens if split_non_spec else 0
+                bptr = conv_meta["batch_ptr"]
+                optr = conv_meta["token_chunk_offset_ptr"]
+                if bptr.device != conv_input_non_spec.device:
+                    bptr = bptr.to(conv_input_non_spec.device)
+                    optr = optr.to(conv_input_non_spec.device)
+                prepared = fused_causal_conv1d_post_conv_prep(
+                    x=conv_input_non_spec,
+                    weight=conv_weights,
+                    bias=self.conv1d.bias,
+                    conv_states=conv_state,
+                    cache_indices=non_spec_state_indices_tensor,
+                    has_initial_state=has_initial_state,
+                    query_start_loc=non_spec_query_start_loc,
+                    batch_ptr=bptr[chunk_skip:],
+                    token_chunk_offset_ptr=optr[chunk_skip:],
+                    num_chunks=int(conv_meta["tot"]) - chunk_skip,
+                    a=a_non_spec,
+                    b=b_non_spec,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    activation=self.activation,
+                    apply_l2norm=True,
+                    output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                    out_tok_offset=tok_skip,
+                    block_m=8,
+                    _output_buffers=scratch_buffers,
+                )
+            else:
+                if split_non_spec:
+                    conv_output_prefill = mixed_qkv_non_spec[num_decode_tokens:]
+                    a_prefill = a_non_spec[num_decode_tokens:]
+                    b_prefill = b_non_spec[num_decode_tokens:]
+                else:
+                    conv_output_prefill = mixed_qkv_non_spec
+                    a_prefill = a_non_spec
+                    b_prefill = b_non_spec
+                prepared = fused_post_conv_prep(
+                    conv_output=conv_output_prefill,
+                    a=a_prefill,
+                    b=b_prefill,
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    num_k_heads=self.num_k_heads // self.tp_size,
+                    head_k_dim=self.head_k_dim,
+                    head_v_dim=self.head_v_dim,
+                    apply_l2norm=True,
+                    output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                    _output_buffers=scratch_buffers,
+                )
             if prefill_scratch is not None and scratch_buffers is None:
                 prefill_scratch[scratch_key] = prepared
             (

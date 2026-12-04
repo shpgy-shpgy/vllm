@@ -301,3 +301,207 @@ def test_vision_fused_residual_layernorm_and_qkv_rope(rows):
     got_qkv = qkv.clone()
     qkv_bias_rope_(got_qkv, qkv_bias, cos, sin, num_heads, head_dim)
     assert torch.equal(got_qkv, ref_qkv.view(rows, 3 * width))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.is_device_capability(120),
+    reason="Requires SM120 MXFP8",
+)
+@pytest.mark.parametrize("rows", [1, 16, 133])
+@torch.inference_mode()
+def test_llm_fused_norm_gate_quant_kernels(rows):
+    """GDN gated RMSNorm, Add+GemmaRMSNorm, and sigmoid-gate quant match reference."""
+    from flashinfer import mxfp8_quantize
+
+    from vllm.mach.mxfp6.qwen35_08b_kernels import (
+        add_gemma_rmsnorm_quant,
+        gdn_gated_rms_norm_quant,
+        sigmoid_gate_quant,
+    )
+
+    def _used_sf_offsets(m: int, k: int) -> torch.Tensor:
+        row = torch.arange(m, device="cuda")[:, None]
+        group = torch.arange(k // 32, device="cuda")[None, :]
+        return (
+            ((row // 128 * ((k // 32 + 3) // 4) + group // 4) * 32 + row % 32) * 4
+            + row % 128 // 32
+        ) * 4 + group % 4
+
+    torch.manual_seed(17)
+    eps = 1e-6
+
+    # 1. GDN gated RMSNorm + MXFP8 quant (strided z from packed in_proj_qkvz)
+    h, d = 16, 128
+    core = torch.randn((rows, h, d), device="cuda", dtype=torch.bfloat16)
+    qkvz = torch.randn((rows, 8192), device="cuda", dtype=torch.bfloat16)
+    z = qkvz[:, 6144:].view(rows, h, d)
+    nw = torch.randn((d,), device="cuda", dtype=torch.float32)
+    cf = core.float()
+    ref_gdn = (
+        (
+            cf
+            * torch.rsqrt(cf.square().mean(-1, keepdim=True) + eps)
+            * nw
+            * torch.nn.functional.silu(z.float())
+        )
+        .to(torch.bfloat16)
+        .reshape(rows, h * d)
+    )
+    ref_q, ref_sf = mxfp8_quantize(ref_gdn, is_sf_swizzled_layout=True)
+    got_q, got_sf = gdn_gated_rms_norm_quant(core, z, nw, eps)
+    offs = _used_sf_offsets(rows, h * d)
+    assert torch.equal(got_sf.flatten()[offs], ref_sf.flatten()[offs])
+    torch.testing.assert_close(got_q.float(), ref_q.float(), rtol=0.15, atol=1e-2)
+
+    # 2. Add + GemmaRMSNorm + MXFP8 quant
+    k = 1024
+    x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)
+    res = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16)
+    gamma = torch.randn((k,), device="cuda", dtype=torch.float32) + 1.0
+    h_sum = x.float() + res.float()
+    ref_norm = (
+        h_sum * torch.rsqrt(h_sum.square().mean(-1, keepdim=True) + eps) * gamma
+    ).to(torch.bfloat16)
+    ref_nq, ref_nsf = mxfp8_quantize(ref_norm, is_sf_swizzled_layout=True)
+    got_nq, got_nsf, got_res = add_gemma_rmsnorm_quant(x, res, gamma, eps)
+    offs_k = _used_sf_offsets(rows, k)
+    assert torch.equal(got_res, h_sum.to(torch.bfloat16))
+    assert torch.equal(got_nsf.flatten()[offs_k], ref_nsf.flatten()[offs_k])
+    torch.testing.assert_close(got_nq.float(), ref_nq.float(), rtol=0.15, atol=1e-2)
+
+    # 3. FullAttn sigmoid gate + MXFP8 quant
+    attn_out = torch.randn((rows, 2048), device="cuda", dtype=torch.bfloat16)
+    gate_buf = torch.randn((rows, 4096), device="cuda", dtype=torch.bfloat16)
+    gate = gate_buf[:, 2048:]
+    ref_sg = (attn_out.float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
+    ref_sq, ref_ssf = mxfp8_quantize(ref_sg, is_sf_swizzled_layout=True)
+    got_sq, got_ssf = sigmoid_gate_quant(attn_out, gate)
+    offs_g = _used_sf_offsets(rows, 2048)
+    assert torch.equal(got_ssf.flatten()[offs_g], ref_ssf.flatten()[offs_g])
+    assert torch.equal(got_sq.view(torch.uint8), ref_sq.view(torch.uint8))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="Requires CUDA",
+)
+@pytest.mark.parametrize("num_decodes", [0, 3])
+@torch.inference_mode()
+def test_fused_causal_conv1d_post_conv_prep(num_decodes):
+    """Fused conv1d+SiLU+split+L2norm+gating matches unfused path and conv_state."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_fn,
+        causal_conv1d_update,
+    )
+    from vllm.third_party.flash_linear_attention.ops.fused_gdn_prefill_post_conv import (  # noqa: E501
+        fused_causal_conv1d_post_conv_prep,
+        fused_post_conv_prep,
+    )
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    seqlens = [1] * num_decodes + [1, 2, 3, 7, 19, 65]
+    total_len = sum(seqlens)
+    batch = len(seqlens)
+    h, hv, k, v = 16, 16, 128, 128
+    dim = 2 * h * k + hv * v
+
+    x = torch.randn((total_len, dim), dtype=torch.bfloat16, device=device)
+    w = torch.randn((dim, 4), dtype=torch.bfloat16, device=device) * 0.2
+    a = torch.randn((total_len, hv), dtype=torch.bfloat16, device=device)
+    b = torch.randn((total_len, hv), dtype=torch.bfloat16, device=device)
+    a_log = torch.randn((hv,), dtype=torch.float32, device=device) * 0.5
+    dt_bias = torch.randn((hv,), dtype=torch.float32, device=device) * 0.5
+    cs_init = torch.randn((32, dim, 3), dtype=torch.bfloat16, device=device)
+    cache_indices = torch.arange(1, batch + 1, dtype=torch.int32, device=device)
+    has_initial = torch.tensor(
+        [True if i < num_decodes else (i % 2 == 0) for i in range(batch)],
+        dtype=torch.bool,
+        device=device,
+    )
+    qsl_cpu = torch.tensor(
+        [0] + torch.cumsum(torch.tensor(seqlens), 0).tolist(), dtype=torch.int32
+    )
+    qsl_dev = qsl_cpu.to(device)
+    nums_dict, bptr, optr = compute_causal_conv1d_metadata(qsl_cpu, device=device)
+
+    meta = SimpleNamespace(
+        nums_dict=nums_dict,
+        batch_ptr=bptr,
+        token_chunk_offset_ptr=optr,
+    )
+
+    cs_ref = cs_init.clone()
+    conv_ref = causal_conv1d_fn(
+        x.transpose(0, 1),
+        w,
+        None,
+        activation="silu",
+        conv_states=cs_ref,
+        has_initial_state=has_initial,
+        cache_indices=cache_indices,
+        query_start_loc=qsl_dev,
+        metadata=meta,
+    ).transpose(0, 1)
+    q_ref, k_ref, v_ref, g_ref, beta_ref = fused_post_conv_prep(
+        conv_ref[num_decodes:],
+        a[num_decodes:],
+        b[num_decodes:],
+        a_log,
+        dt_bias,
+        h,
+        k,
+        v,
+        apply_l2norm=True,
+        output_g_exp=True,
+    )
+
+    cs_got = cs_init.clone()
+    if num_decodes > 0:
+        decode_got = causal_conv1d_update(
+            x[:num_decodes],
+            cs_got,
+            w,
+            None,
+            "silu",
+            conv_state_indices=cache_indices[:num_decodes],
+            validate_data=True,
+            out=torch.empty_like(x[:num_decodes]),
+        )
+        torch.testing.assert_close(
+            decode_got, conv_ref[:num_decodes], rtol=1e-2, atol=2e-2
+        )
+
+    q_got, k_got, v_got, g_got, beta_got = fused_causal_conv1d_post_conv_prep(
+        x=x,
+        weight=w,
+        bias=None,
+        conv_states=cs_got,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial,
+        query_start_loc=qsl_dev,
+        batch_ptr=nums_dict[8]["batch_ptr"][num_decodes:],
+        token_chunk_offset_ptr=nums_dict[8]["token_chunk_offset_ptr"][num_decodes:],
+        num_chunks=int(nums_dict[8]["tot"]) - num_decodes,
+        a=a,
+        b=b,
+        A_log=a_log,
+        dt_bias=dt_bias,
+        num_k_heads=h,
+        head_k_dim=k,
+        head_v_dim=v,
+        activation="silu",
+        apply_l2norm=True,
+        output_g_exp=True,
+        out_tok_offset=num_decodes,
+        block_m=8,
+    )
+    assert torch.equal(cs_got, cs_ref)
+    torch.testing.assert_close(g_got, g_ref, rtol=0, atol=0)
+    torch.testing.assert_close(beta_got, beta_ref, rtol=0, atol=0)
+    torch.testing.assert_close(q_got, q_ref, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(k_got, k_ref, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(v_got, v_ref, rtol=2e-2, atol=2e-2)

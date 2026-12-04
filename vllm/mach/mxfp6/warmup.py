@@ -208,6 +208,11 @@ def _prepare_mxfp8_sm120_adapters(model, config, ordered_gdn_enabled: bool) -> N
 
         prepare_norm_quant_model(model, config)
 
+    if getattr(config.model_config, "mach_qwen35_08b", False):
+        from .qwen35_08b import prepare_llm as prepare_08b_llm
+
+        prepare_08b_llm(model, config)
+
 
 def activate_dense_defaults(config) -> None:
     """Restore the serialized decision in spawned workers before model loading."""
