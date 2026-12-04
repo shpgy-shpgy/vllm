@@ -78,8 +78,8 @@ Set `LLM_COMPRESSOR_ROOT` to a compatible llm-compressor checkout containing
 
 ## Verified Results on RTX 5090 (0.34.0_opt)
 
-The following results are reported by the source changes `e30e7f8666` and
-`38b8ed63b0`; they were not rerun as part of this migration.
+The following results are reported by the source changes `e30e7f8666`,
+`38b8ed63b0`, and `a44b284b0b`; they were not rerun as part of this migration.
 
 Model: `/data1/deploy/qwen3.5_cls/Qwen3.5-0.8B-query-match-vl-3class-261015-v2-mxfp8-encoder-llm`
 Stack: `vllm 0.34.0`, `torch 2.14.0+cu130`, `triton 3.8.0`, `flashinfer 0.7.3`,
@@ -87,9 +87,11 @@ Stack: `vllm 0.34.0`, `torch 2.14.0+cu130`, `triton 3.8.0`, `flashinfer 0.7.3`,
 
 - **Throughput & Latency** (`K12_mm_data_10000_20261019/train_10000_custom-message.csv`,
   1,000 warmup + 2 × 10,000 timed requests, cache reset per round): fixed
-  concurrency with a client limit of 64, not a rate-limited Poisson test. There
-  was no target QPS; the source results did not record the actual request-send
-  QPS or random seed. The QPS below is successful request throughput.
+  concurrency with a client limit of 64 unless otherwise specified; the C=96
+  and C=128 results use the stated client limits. These were not rate-limited
+  Poisson tests, so there was no target QPS. The source results did not record
+  the actual request-send QPS or random seed. The QPS below is successful request
+  throughput.
     - Python 4-API baseline: **`213.10 QPS`**, Pooled P99 TTFT **`644.17 ms`**
       (20,000/20,000 succeeded; R1 `212.73 QPS`, R2 `213.47 QPS`)
     - Rust frontend baseline (BF16): **`215.37 QPS`**, Pooled P99 TTFT **`600.10 ms`**

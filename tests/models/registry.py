@@ -1418,6 +1418,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "",
         is_available_online=False,
     ),
+    "Qwen4MoeForConditionalGeneration": _HfExamplesInfo(
+        "Qwen/Qwen4-35B-A3B-FP8",
+        trust_remote_code=True,
+        max_model_len=4096,
+    ),
     "Qwen3OmniMoeForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-Omni-30B-A3B-Instruct",
         max_model_len=4096,

@@ -3432,6 +3432,32 @@ fn serve_frontend_config_does_not_manage_engine_without_local_engines() {
 }
 
 #[test]
+fn frontend_config_passes_device_normalization_from_args_json() {
+    for expected in [false, true] {
+        let args_json =
+            format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B","mm_device_do_normalize":{expected}}}"#);
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            &args_json,
+        ])
+        .unwrap();
+
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        assert_eq!(args.into_config().mm_device_do_normalize, expected);
+    }
+}
+
+#[test]
 fn frontend_config_trusts_request_chat_template_from_args_json() {
     let cli = Cli::try_parse_from([
         "vllm-rs",

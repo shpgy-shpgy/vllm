@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import json
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -29,6 +30,42 @@ from vllm.transformers_utils.model_arch_config_convertor import (
 )
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+
+def test_qwen4_moe_checkpoint_config_loads_without_remote_code(tmp_path):
+    from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig, Qwen4ExpVisionConfig
+
+    from vllm.transformers_utils.config import get_config
+
+    checkpoint_config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "hc_count": 4,
+            "ple_layer_ids": [2],
+            "eos_token_id": 248044,
+        },
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "hidden_size": 1152,
+            "patch_size": 16,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint_config))
+
+    config = get_config(tmp_path, trust_remote_code=False)
+
+    assert isinstance(config, Qwen4ExpConfig)
+    assert config.architectures == ["Qwen4MoeForConditionalGeneration"]
+    assert isinstance(config.text_config, Qwen4ExpTextConfig)
+    assert config.text_config.hidden_size == 2048
+    assert config.text_config.hc_count == 4
+    assert config.text_config.ple_layer_ids == [2]
+    assert isinstance(config.vision_config, Qwen4ExpVisionConfig)
+    assert config.vision_config.hidden_size == 1152
+    assert config.vision_config.patch_size == 16
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
