@@ -43,6 +43,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
     Qwen3_5Model,
+    QwenVocabParallelSamplingMixin,
 )
 from vllm.model_executor.models.qwen3_next import (
     Qwen3NextAttention,
@@ -654,6 +655,7 @@ class Qwen4ExpModel(nn.Module):
 
 class Qwen4ExpForCausalLM(
     nn.Module,
+    QwenVocabParallelSamplingMixin,
     HasInnerState,
     SupportsHCSP,
     SupportsLoRA,
